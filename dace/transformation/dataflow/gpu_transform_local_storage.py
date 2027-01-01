@@ -13,6 +13,7 @@ from dace.properties import Property, make_properties
 from dace.sdfg import SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @dataclasses.dataclass
@@ -88,7 +89,7 @@ class GPUTransformLocalStorage(transformation.SingleStateTransformation):
             # Disallow GPUTransform on nested maps in permissive mode
             if not permissive:
                 if graph.entry_node(map_entry) is not None:
-                    return False
+                    return Refusal("The map is nested in another map", map_entry)
 
             # Map schedules that are disallowed to transform to GPUs
             if (
@@ -97,11 +98,11 @@ class GPUTransformLocalStorage(transformation.SingleStateTransformation):
                 or candidate_map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
                 or candidate_map.schedule == dtypes.ScheduleType.Sequential
             ):
-                return False
+                return Refusal("The map has an MPI, GPU, or sequential schedule", map_entry, candidate_map.schedule)
 
             # Dynamic map ranges cannot become kernels
             if sd.has_dynamic_map_inputs(graph, map_entry):
-                return False
+                return Refusal("The range of the map depends on dynamic inputs", map_entry)
 
             # Recursively check parent for GPU schedules
             sdict = graph.scope_dict()
@@ -111,7 +112,9 @@ class GPUTransformLocalStorage(transformation.SingleStateTransformation):
                     current_node.map.schedule == dtypes.ScheduleType.GPU_Device
                     or current_node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
                 ):
-                    return False
+                    return Refusal(
+                        "The map is nested in a map that already has a GPU schedule", map_entry, current_node
+                    )
                 current_node = sdict[current_node]
 
             # Ensure that map does not include internal arrays that are
@@ -123,14 +126,16 @@ class GPUTransformLocalStorage(transformation.SingleStateTransformation):
                     and node.desc(sdfg).storage != dtypes.StorageType.Default
                     and node.desc(sdfg).storage != dtypes.StorageType.Register
                 ):
-                    return False
+                    return Refusal(
+                        "The map contains a container whose storage is neither Default nor Register", map_entry, node
+                    )
 
             # If one of the outputs is a stream, do not match
             map_exit = graph.exit_node(map_entry)
             for edge in graph.out_edges(map_exit):
                 dst = graph.memlet_path(edge)[-1].dst
                 if isinstance(dst, nodes.AccessNode) and isinstance(sdfg.arrays[dst.data], data.Stream):
-                    return False
+                    return Refusal("An output of the map is a stream", map_entry, dst)
 
             return True
         elif expr_index == 1:
@@ -144,7 +149,9 @@ class GPUTransformLocalStorage(transformation.SingleStateTransformation):
                     current_node.map.schedule == dtypes.ScheduleType.GPU_Device
                     or current_node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
                 ):
-                    return False
+                    return Refusal(
+                        "The reduction is nested in a map that already has a GPU schedule", reduce, current_node
+                    )
                 current_node = sdict[current_node]
 
             return True

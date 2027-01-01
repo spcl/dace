@@ -19,6 +19,7 @@ from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.sdfg.utils import consolidate_edges_scope
 from dace.transformation import transformation
 from dace.transformation.helpers import find_contiguous_subsets
+from dace.transformation.refusal import Refusal
 from dace.transformation.subgraph import helpers
 
 
@@ -82,7 +83,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         desc="A list of array names to treat as non-transients and not compress",
     )
 
-    def can_be_applied(self, sdfg: SDFG, subgraph: StateSubgraphView) -> bool:
+    def can_be_applied(self, sdfg: SDFG, subgraph: StateSubgraphView) -> bool | Refusal:
         """
         Fusible if
 
@@ -100,7 +101,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         graph: SDFGState = subgraph.graph
         for node in subgraph.nodes():
             if node not in graph.nodes():
-                return False
+                return Refusal("A node of the subgraph is not in the state of the subgraph", node, graph)
 
         # next, get all the maps
         map_entries = helpers.get_outermost_scope_maps(sdfg, graph, subgraph)
@@ -110,22 +111,22 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         # 1. basic checks:
         # 1.1 we need to have at least two maps
         if len(maps) <= 1:
-            return False
+            return Refusal("The subgraph has fewer than two outermost maps")
 
         # 1.2 check whether all maps are the same
         base_map = maps[0]
         for map in maps:
             if map.get_param_num() != base_map.get_param_num():
-                return False
+                return Refusal("The maps have different numbers of parameters", base_map, map)
             if not all(p1 == p2 for (p1, p2) in zip(map.params, base_map.params)):
-                return False
+                return Refusal("The maps have different parameters", base_map, map)
             if not map.range == base_map.range:
-                return False
+                return Refusal("The maps have different ranges", base_map, map)
 
         # 1.3 check whether all map entries have the same schedule
         schedule = map_entries[0].schedule
         if not all(entry.schedule == schedule for entry in map_entries):
-            return False
+            return Refusal("The maps do not all have the same schedule", schedule)
 
         # 2. check intermediate feasiblility
         # see map_fusion.py for similar checks
@@ -136,16 +137,19 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         try:
             node_config = SubgraphFusion.get_adjacent_nodes(sdfg, graph, map_entries)
         except NotImplementedError:
-            return False
+            return Refusal("An access node between the maps is also written from outside of the maps")
         in_nodes, intermediate_nodes, out_nodes = node_config
 
         # A map output that flows straight into an enclosing scope's exit has no container to fuse through.
         if not all(isinstance(n, nodes.AccessNode) for n in out_nodes):
-            return False
+            return Refusal(
+                "An output of a map goes directly to the exit of an enclosing scope instead of an access node"
+            )
 
         # 2.2 topological feasibility:
-        if not SubgraphFusion.check_topo_feasibility(sdfg, graph, map_entries, intermediate_nodes, out_nodes):
-            return False
+        result = SubgraphFusion.check_topo_feasibility(sdfg, graph, map_entries, intermediate_nodes, out_nodes)
+        if not result:
+            return result
 
         # 2.3 memlet feasibility
         # For each intermediate node, look at whether inner adjacent
@@ -157,7 +161,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                 sdfg, graph, intermediate_nodes, map_entries, map_exits
             )
         except NotImplementedError:
-            return False
+            return Refusal("It cannot be determined which dimensions of a container between the maps do not change")
 
         for node in intermediate_nodes:
             upper_subsets = set()
@@ -175,7 +179,11 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                     in_in_edge = graph.memlet_path(in_edge)[-2]
                     subset_params = {str(s) for s in in_in_edge.data.subset.free_symbols}
                     if any(p not in subset_params for p in in_edge.src.map.params):
-                        return False
+                        return Refusal(
+                            "A map reduces over one of its parameters into a container that another map reads",
+                            in_edge.src,
+                            node.data,
+                        )
                 if in_edge.src in map_exits:
                     for iedge in graph.in_edges(in_edge.src):
                         if iedge.dst_conn[2:] == in_edge.src_conn[3:]:
@@ -192,7 +200,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                         "from outside the maps are not"
                         "allowed yet."
                     )
-                    return False
+                    return Refusal("An access node between the maps is also written from outside of the maps", node)
 
             # find lower_subsets
             for out_edge in graph.out_edges(node):
@@ -210,12 +218,14 @@ class SubgraphFusion(transformation.SubgraphTransformation):
             try:
                 contiguous_upper = find_contiguous_subsets(upper_subsets)
                 if len(contiguous_upper) > 1:
-                    return False
+                    return Refusal("The maps write separate parts of a container that another map reads", node.data)
             except TypeError:
                 warnings.warn(
                     "SubgraphFusion::Could not determine whether subset is continuous.Exiting Check with False."
                 )
-                return False
+                return Refusal(
+                    "It cannot be determined whether the maps write a contiguous part of a container", node.data
+                )
 
             # now take union of upper subsets
             upper_iter = iter(upper_subsets)
@@ -224,13 +234,20 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                 union_upper = subsets.union(union_upper, subs)
                 if not union_upper:
                     # something went wrong using union -- we'd rather abort
-                    return False
+                    return Refusal(
+                        "The parts of a container that the maps write cannot be combined into one subset", node.data
+                    )
 
             # finally check coverage
             # every lower subset must be completely covered by union_upper
             for lower_subset in lower_subsets:
                 if not union_upper.covers(lower_subset):
-                    return False
+                    return Refusal(
+                        "A map reads a subset of a container that is not covered by what the maps write",
+                        lower_subset,
+                        node.data,
+                        union_upper,
+                    )
 
         # 2.4 Check for WCRs in out nodes: If there is one, the corresponding
         # data must never be accessed anywhere else
@@ -263,7 +280,10 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                         or in_edge.data.data in intermediate_data
                         or in_edge.data.data in view_data
                     ):
-                        return False
+                        return Refusal(
+                            "A container that a map writes with a conflict resolution is also read or viewed",
+                            in_edge.data.data,
+                        )
 
         # Check compressibility for each intermediate node -- this is needed in the following checks
         is_compressible = SubgraphFusion.determine_compressible_nodes(
@@ -277,12 +297,20 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                     for e in graph.memlet_tree(out_edge):
                         if isinstance(e.dst, nodes.AccessNode) and isinstance(sdfg.data(e.dst.data), dace.data.View):
                             warnings.warn("SubgraphFusion::View Node Compression not supported!")
-                            return False
+                            return Refusal(
+                                "A container between the maps that would be reduced in size is accessed through a view",
+                                n.data,
+                                e.dst,
+                            )
                 for in_edge in graph.in_edges(n):
                     for e in graph.memlet_tree(in_edge):
                         if isinstance(e.src, nodes.AccessNode) and isinstance(sdfg.data(e.src.data), dace.data.View):
                             warnings.warn("SubgraphFusion::View Node Compression not supported")
-                            return False
+                            return Refusal(
+                                "A container between the maps that would be reduced in size is accessed through a view",
+                                n.data,
+                                e.src,
+                            )
 
         # 2.6 Check for disjoint accesses for arrays that cannot be compressed
         if self.disjoint_subsets == True:
@@ -314,7 +342,13 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                             for eb in out_leaves:
                                 if ea.data.src_subset == eb.data.dst_subset:  # Equal - no data race
                                     continue
-                                return False  # Otherwise - potential data race
+                                # Otherwise - potential data race
+                                return Refusal(
+                                    "A map may write elements of a container that another iteration reads",
+                                    node.data,
+                                    ea.data,
+                                    eb.data,
+                                )
 
             for node_data, compressible in is_compressible.items():
                 # we only care about disjoint subsets...
@@ -337,7 +371,10 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                                             access_set = subsets.union(access_set, current_subset)
                                             if access_set is None:
                                                 warnings.warn("SubgraphFusion::Disjoint Access found")
-                                                return False
+                                                return Refusal(
+                                                    "The subsets accessed in a container cannot be combined into one",
+                                                    node_data,
+                                                )
                             for e in graph.in_edges(node):
                                 if e.src in map_exits:
                                     for ie in graph.in_edges(e.src):
@@ -349,7 +386,10 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                                             access_set = subsets.union(access_set, current_subset)
                                             if access_set is None:
                                                 warnings.warn("SubgraphFusion::Disjoint Access found")
-                                                return False
+                                                return Refusal(
+                                                    "The subsets accessed in a container cannot be combined into one",
+                                                    node_data,
+                                                )
 
                         # compare iteration space i_d and i_d-1 in each dimension,
                         # where i_d is the iteration variable of the respective dimension
@@ -368,10 +408,15 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                             try:
                                 intersection = rng_1dim.intersects(orng_1dim)
                             except TypeError:
-                                return False
+                                return Refusal(
+                                    "It cannot be determined whether different iterations access different elements",
+                                    node_data,
+                                )
                             if intersection is None or intersection == True:
                                 warnings.warn("SubgraphFusion::Disjoint Accesses found!")
-                                return False
+                                return Refusal(
+                                    "Different iterations may access the same elements of a container", node_data
+                                )
 
         return True
 
@@ -450,7 +495,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         :param map_entries: List of outermost scoped map entries induced by subgraph
         :param intermediate_nodes: List of intermediate access nodes
         :param out_nodes: List of outgoing access nodes
-        :return: Boolean value indicating fusibility
+        :return: True if the maps can be fused, otherwise a refusal with the reason.
         """
         # For each intermediate and out node: must never reach any map
         # entry if it is not connected to map entry immediately
@@ -484,7 +529,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
             for forbidden_node in nodes_to_check:
                 if not visit_descendants(graph, forbidden_node, visited, map_entries):
-                    return False
+                    return Refusal("The output of a map reaches another map through nodes outside of the maps", node)
 
         return True
 

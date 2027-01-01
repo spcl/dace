@@ -26,9 +26,7 @@ class LoopPeeling(LoopUnroll):
     )
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        if not super().can_be_applied(graph, expr_index, sdfg, permissive):
-            return False
-        return True
+        return super().can_be_applied(graph, expr_index, sdfg, permissive)
 
     def _modify_cond(self, condition, var, step):
         condition = pystr_to_symbolic(condition.as_string)

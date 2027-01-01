@@ -6,6 +6,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
 from dace.symbolic import symlist
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class MapInterchange(transformation.SingleStateTransformation):
@@ -36,18 +37,32 @@ class MapInterchange(transformation.SingleStateTransformation):
         for s in inner_map_entry.map.range:
             map_deps |= set(map(str, symlist(s)))
         if any(dep in outer_map_entry.map.params for dep in map_deps):
-            return False
+            return Refusal(
+                "The inner map range depends on a parameter of the outer map",
+                inner_map_entry.map.range,
+                outer_map_entry.map.params,
+            )
 
         # Check that the destination of all the outgoing edges
         # from the outer map's entry is the inner map's entry.
         for e in graph.out_edges(outer_map_entry):
             if e.dst != inner_map_entry:
-                return False
+                return Refusal(
+                    "The outer map entry leads to a node other than the inner map entry",
+                    outer_map_entry,
+                    e.dst,
+                    inner_map_entry,
+                )
         # Check that the source of all the incoming edges
         # to the inner map's entry is the outer map's entry.
         for e in graph.in_edges(inner_map_entry):
             if e.src != outer_map_entry:
-                return False
+                return Refusal(
+                    "The inner map entry has an input from a node other than the outer map entry",
+                    inner_map_entry,
+                    e.src,
+                    outer_map_entry,
+                )
             # Check that dynamic input range memlets are independent of
             # first map range
             if e.dst_conn and not e.dst_conn.startswith("IN_"):
@@ -55,7 +70,12 @@ class MapInterchange(transformation.SingleStateTransformation):
                 for s in e.data.subset:
                     memlet_deps |= set(map(str, symlist(s)))
                 if any(dep in outer_map_entry.map.params for dep in memlet_deps):
-                    return False
+                    return Refusal(
+                        "A memlet that provides a dynamic range of the inner map depends on a parameter of the outer map",
+                        e.data,
+                        inner_map_entry,
+                        outer_map_entry.map.params,
+                    )
 
         # Check the edges between the exits of the two maps.
         inner_map_exit = graph.exit_node(inner_map_entry)
@@ -65,12 +85,22 @@ class MapInterchange(transformation.SingleStateTransformation):
         # from the inner map's exit is the outer map's exit.
         for e in graph.out_edges(inner_map_exit):
             if e.dst != outer_map_exit:
-                return False
+                return Refusal(
+                    "The inner map exit leads to a node other than the outer map exit",
+                    inner_map_exit,
+                    e.dst,
+                    outer_map_exit,
+                )
         # Check that the source of all the incoming edges
         # to the outer map's exit is the inner map's exit.
         for e in graph.in_edges(outer_map_exit):
             if e.src != inner_map_exit:
-                return False
+                return Refusal(
+                    "The outer map exit has an input from a node other than the inner map exit",
+                    outer_map_exit,
+                    e.src,
+                    inner_map_exit,
+                )
 
         return True
 

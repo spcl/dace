@@ -8,6 +8,7 @@ from dace.sdfg.sdfg import SDFG, ControlFlowBlock, InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_detection import DetectLoop
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -18,16 +19,17 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         expr_index: int,
         sdfg: transformation.SDFG,
         permissive: bool = False,
-    ) -> bool:
+    ) -> bool | Refusal:
         # Check loop detection with permissive = True, which allows loops where no iteration variable could be detected.
         # We want this to detect while loops.
-        if not super().can_be_applied(graph, expr_index, sdfg, permissive=True):
-            return False
+        result = super().can_be_applied(graph, expr_index, sdfg, permissive=True)
+        if not result:
+            return result
 
         # Check that there's a condition edge, that's the only requirement to lift it into loop.
         cond_edge = self.loop_condition_edge()
         if not cond_edge or cond_edge.data.condition is None:
-            return False
+            return Refusal("The loop has no edge with a loop condition", self.loop_begin)
         return True
 
     def _get_to_execute_before(self) -> ControlFlowBlock | None:

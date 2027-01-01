@@ -35,6 +35,7 @@ from dace.sdfg import state as st
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.refusal import Refusal
 
 PassT = TypeVar("PassT", bound=ppl.Pass)
 
@@ -136,7 +137,7 @@ class PatternTransformation(TransformationBase):
 
     def can_be_applied(
         self, graph: ControlFlowRegion | SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False
-    ) -> bool:
+    ) -> bool | Refusal:
         """Returns True if this transformation can be applied on the candidate
         matched subgraph.
 
@@ -147,7 +148,7 @@ class PatternTransformation(TransformationBase):
         :param sdfg: If `graph` is an SDFGState, its parent SDFG. Otherwise
                      should be equal to `graph`.
         :param permissive: Whether transformation should run in permissive mode.
-        :return: True if the transformation can be applied.
+        :return: True if the transformation can be applied, otherwise a :class:`Refusal` that says why not.
         """
         raise NotImplementedError
 
@@ -394,6 +395,8 @@ class PatternTransformation(TransformationBase):
         if verify:
             can_be_applied = instance.can_be_applied(graph, expr_index, sdfg, permissive=permissive)
             if apply and (not can_be_applied):
+                if isinstance(can_be_applied, Refusal):
+                    raise ValueError(f"Transformation cannot be applied on the given subgraph: {can_be_applied}")
                 raise ValueError('Transformation cannot be applied on the given subgraph ("can_be_applied" failed)')
             elif not apply:
                 return can_be_applied
@@ -458,7 +461,7 @@ class PatternTransformation(TransformationBase):
         expr_index: int = 0,
         permissive: bool = False,
         **where: nd.Node | SDFGState,
-    ) -> bool:
+    ) -> bool | Refusal:
         """
         Checks if the given transformation can be applied to a subgraph, defined by
         a set of nodes.
@@ -571,7 +574,7 @@ class SingleStateTransformation(PatternTransformation, abc.ABC):
         pass
 
     @abc.abstractmethod
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
         """Returns True if this transformation can be applied on the candidate matched subgraph.
 
         :param graph: SDFGState object in which the match was found.
@@ -582,7 +585,7 @@ class SingleStateTransformation(PatternTransformation, abc.ABC):
                            that was matched.
         :param sdfg: The parent SDFG of the matched state.
         :param permissive: Whether transformation should run in permissive mode.
-        :return: True if the transformation can be applied.
+        :return: True if the transformation can be applied, otherwise a :class:`Refusal` that says why not.
         """
         pass
 
@@ -627,7 +630,9 @@ class MultiStateTransformation(PatternTransformation, abc.ABC):
         pass
 
     @abc.abstractmethod
-    def can_be_applied(self, graph: ControlFlowRegion, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(
+        self, graph: ControlFlowRegion, expr_index: int, sdfg: SDFG, permissive: bool = False
+    ) -> bool | Refusal:
         """Returns True if this transformation can be applied on the candidate matched subgraph.
 
         :param graph: SDFG object in which the match was found.
@@ -638,7 +643,7 @@ class MultiStateTransformation(PatternTransformation, abc.ABC):
                            that was matched.
         :param sdfg: The SDFG in which the match was found (equal to ``graph``).
         :param permissive: Whether transformation should run in permissive mode.
-        :return: True if the transformation can be applied.
+        :return: True if the transformation can be applied, otherwise a :class:`Refusal` that says why not.
         """
         pass
 
@@ -898,7 +903,7 @@ class SubgraphTransformation(TransformationBase):
             graph = graph.node(self.state_id)
         return gr.SubgraphView(graph, [graph.node(idx) for idx in self.subgraph])
 
-    def can_be_applied(self, sdfg: SDFG, subgraph: gr.SubgraphView) -> bool:
+    def can_be_applied(self, sdfg: SDFG, subgraph: gr.SubgraphView) -> bool | Refusal:
         """
         Tries to match the transformation on a given subgraph, returning
         ``True`` if this transformation can be applied.
@@ -906,7 +911,7 @@ class SubgraphTransformation(TransformationBase):
         :param sdfg: The SDFG that includes the subgraph.
         :param subgraph: The SDFG or state subgraph to try to apply the
                          transformation on.
-        :return: True if the subgraph can be transformed, or False otherwise.
+        :return: True if the subgraph can be transformed, otherwise a :class:`Refusal` that says why not.
         """
         pass
 
@@ -992,6 +997,8 @@ class SubgraphTransformation(TransformationBase):
         if verify:
             can_be_applied = instance.can_be_applied(sdfg, subgraph)
             if apply and (not can_be_applied):
+                if isinstance(can_be_applied, Refusal):
+                    raise ValueError(f"Transformation cannot be applied on the given subgraph: {can_be_applied}")
                 raise ValueError('Transformation cannot be applied on the given subgraph ("can_be_applied" failed)')
             elif not apply:
                 return can_be_applied
@@ -1037,7 +1044,9 @@ class SubgraphTransformation(TransformationBase):
         )
 
     @classmethod
-    def can_be_applied_to(cls, sdfg: SDFG, *where: nd.Node | SDFGState | gr.SubgraphView, **options: Any) -> bool:
+    def can_be_applied_to(
+        cls, sdfg: SDFG, *where: nd.Node | SDFGState | gr.SubgraphView, **options: Any
+    ) -> bool | Refusal:
         """
         Checks if the transformation can be applied to a given subgraph, defined
         by a set of nodes.

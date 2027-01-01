@@ -6,6 +6,7 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -30,11 +31,15 @@ class MapDimShuffle(transformation.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         map_entry: nodes.MapEntry = self.map_entry
         if self.parameters is None:
-            return False
+            return Refusal("No new order of the map parameters was given", map_entry)
         if len(self.parameters) != len(map_entry.map.params):
-            return False
+            return Refusal(
+                "The given order does not have as many parameters as the map", self.parameters, map_entry.map.params
+            )
         if set(self.parameters) != set(map_entry.map.params):
-            return False
+            return Refusal(
+                "The given order does not consist of the parameters of the map", self.parameters, map_entry.map.params
+            )
         return True
 
     def apply(self, graph: SDFGState, sdfg: SDFG):

@@ -23,6 +23,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @dataclass(slots=True)
@@ -156,7 +157,12 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         return not (match.reads | match.locals) & names and not match.assigned & symbols
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        return self.match() is not None
+        if self.match() is None:
+            return Refusal(
+                "The conditional block is not a private, single-branch guard of maps in an enclosing map",
+                self.cond_block,
+            )
+        return True
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         cond_block: ConditionalBlock = self.cond_block

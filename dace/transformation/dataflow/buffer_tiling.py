@@ -6,6 +6,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapFusionVertical, MapTiling, MapTilingWithOverlap, TrivialMapElimination
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -38,34 +39,39 @@ class BufferTiling(transformation.SingleStateTransformation):
         for buf in graph.all_nodes_between(map1_exit, map2_entry):
             # Check that buffers are AccessNodes.
             if not isinstance(buf, nodes.AccessNode):
-                return False
+                return Refusal("A node between the two maps is not an access node", buf)
 
             # Check that buffers are transient.
             if not sdfg.arrays[buf.data].transient:
-                return False
+                return Refusal("The buffer between the two maps is not transient", buf)
 
             # Check that buffers have exactly 1 input and 1 output edge.
             if graph.in_degree(buf) != 1:
-                return False
+                return Refusal("The buffer between the two maps is not written by exactly one edge", buf)
             if graph.out_degree(buf) != 1:
-                return False
+                return Refusal("The buffer between the two maps is not read by exactly one edge", buf)
 
             # Check that buffers are next to the maps.
             if graph.in_edges(buf)[0].src != map1_exit:
-                return False
+                return Refusal("The buffer is not written directly by the exit of the first map", buf, map1_exit)
             if graph.out_edges(buf)[0].dst != map2_entry:
-                return False
+                return Refusal("The buffer is not read directly by the entry of the second map", buf, map2_entry)
 
             # Check that the data consumed is provided.
             provided = graph.in_edges(buf)[0].data.subset
             consumed = graph.out_edges(buf)[0].data.subset
             if not provided.covers(consumed):
-                return False
+                return Refusal(
+                    "The first map does not write everything that the second map reads from the buffer",
+                    buf,
+                    provided,
+                    consumed,
+                )
 
             # Check that buffers occur only once in this state.
             num_occurrences = len([n for n in graph.nodes() if isinstance(n, nodes.AccessNode) and n.data == buf])
             if num_occurrences > 1:
-                return False
+                return Refusal("The buffer between the two maps has more than one access node in the state", buf)
         return True
 
     def apply(self, graph, sdfg):

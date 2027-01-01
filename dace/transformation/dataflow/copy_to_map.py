@@ -5,6 +5,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import memlet_utils as mutils
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as xf
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -30,10 +31,10 @@ class CopyToMap(xf.SingleStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.a, cls.b)]
 
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
         a_b_edges = graph.edges_between(self.a, self.b)
         if len(a_b_edges) == 0:
-            return False
+            return Refusal("There is no edge between the two access nodes", self.a, self.b)
         # NOTE: Technically it would be enough to check only one edge, but this would
         #   impose a restriction on `can_memlet_be_turned_into_a_map()`.
         if not any(
@@ -42,7 +43,7 @@ class CopyToMap(xf.SingleStateTransformation):
             )
             for a_b_edge in a_b_edges
         ):
-            return False
+            return Refusal("No copy between the two access nodes can be turned into a map", self.a, self.b)
 
         return True
 

@@ -8,6 +8,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import ConditionalBlock, ContinueBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -29,33 +30,33 @@ class ContinueToCondition(ppl.Pass):
             if self.can_be_applied(node):
                 self.apply(node, sdfg)
 
-    def can_be_applied(self, cb: ContinueBlock) -> bool:
+    def can_be_applied(self, cb: ContinueBlock) -> bool | Refusal:
         # Must be a continue block...
         if not isinstance(cb, ContinueBlock):
-            return False
+            return Refusal("The block is not a continue block", cb)
 
         # ...in a conditional block...
         pg = cb.parent_graph.parent_graph
         if not isinstance(pg, ConditionalBlock):
-            return False
+            return Refusal("The continue block is not directly in a branch of a conditional block", cb)
         if len(pg.branches) != 1:
-            return False
+            return Refusal("The conditional block around the continue block does not have exactly one branch", pg)
 
         # ...with a single branch...
         code, cfg = pg.branches[0]
         if len(cfg.nodes()) != 1:
-            return False
+            return Refusal("The branch contains other blocks than the continue block", cfg)
         if cfg.nodes()[0] is not cb:
-            return False
+            return Refusal("The only block of the branch is not the continue block", cfg)
 
         # ...and the parent graph must have a single successor..
         outer_cfg = pg.parent_graph
         if len(outer_cfg.successors(pg)) > 1:
-            return False
+            return Refusal("The conditional block has more than one successor", pg)
 
         # ..and the conditional block must be directly nested in a loop.
         if not isinstance(outer_cfg, LoopRegion):
-            return False
+            return Refusal("The conditional block is not directly in a loop", pg)
 
         return True
 

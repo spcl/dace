@@ -11,6 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_scope
 from dace.sdfg.utils import consolidate_edges
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -56,7 +57,9 @@ class MapExpansion(pm.SingleStateTransformation):
     def can_be_applied(self, graph: dace.SDFGState, expr_index: int, sdfg: dace.SDFG, permissive: bool = False):
         # A candidate subgraph matches the map-expansion pattern when it
         # includes an N-dimensional map, with N greater than one.
-        return self.map_entry.map.get_param_num() > 1
+        if not self.map_entry.map.get_param_num() > 1:
+            return Refusal("The map does not have more than one dimension", self.map_entry)
+        return True
 
     def generate_new_maps(self, current_map: nodes.Map):
         if self.expansion_limit is None:

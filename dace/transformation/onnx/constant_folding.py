@@ -13,6 +13,7 @@ from dace.properties import make_properties
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 if TYPE_CHECKING:
     from dace.frontend.ml.onnx import ONNXModel
@@ -68,10 +69,10 @@ class ConstantFolding(transformation.SingleStateTransformation):
 
         # SDFG must be imported from an ONNXModel
         if not hasattr(sdfg, "_parent_onnx_model"):
-            return False
+            return Refusal("The SDFG was not imported from an ONNX model", sdfg)
 
         if not "ONNX" + node.schema.name not in NONDETERMINISTIC_OPS:
-            return False
+            return Refusal("The operator does not always give the same result for the same inputs", node)
 
         if isinstance(node, donnx.ONNXShape):
             assert len(graph.in_edges(node)) == 1
@@ -82,14 +83,14 @@ class ConstantFolding(transformation.SingleStateTransformation):
                 np.array(shape_desc.shape, np.int64)
             except Exception:
                 # this happens if the shape is symbolic, for example
-                return False
+                return Refusal("The shape of the input is not constant", shape_desc.shape)
 
             return True
 
         # all inputs are constant
         for edge in graph.in_edges(node):
             if not ConstantFolding.is_constant(sdfg, graph, edge.src):
-                return False
+                return Refusal("An input of the operator is not constant", edge.src)
 
         return True
 

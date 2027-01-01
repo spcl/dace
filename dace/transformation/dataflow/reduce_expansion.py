@@ -14,6 +14,7 @@ from dace.sdfg.scope import ScopeTree
 from dace.sdfg.state import SDFGState
 from dace.symbolic import symstr
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -90,14 +91,14 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         axes = reduce_node.axes
         # we cannot expand upon full reduction
         if axes is None:
-            return False
+            return Refusal("The reduction is over all axes of its input", reduce_node)
 
         # we cannot expand if there are not outer dimensions
         for i, sz in enumerate(inedge.data.subset.size()):
             if i not in reduce_node.axes and sz != 1:
                 break
         else:
-            return False
+            return Refusal("Every axis that the reduction keeps has size one", reduce_node, inedge.data.subset)
 
         return True
 

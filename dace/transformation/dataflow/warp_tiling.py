@@ -7,6 +7,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation as xf
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -34,14 +35,18 @@ class WarpTiling(xf.SingleStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.mapentry)]
 
-    def can_be_applied(self, graph: SDFGState, expr_index, sdfg: SDFG, permissive) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index, sdfg: SDFG, permissive) -> bool | Refusal:
         me = self.mapentry
 
         if len(xfh.get_internal_scopes(graph, me, immediate=True)) == 0:
-            return False
+            return Refusal("The map does not contain another map", me)
 
         # GPU map that has no predefined thread-block maps
-        return me.schedule == dtypes.ScheduleType.GPU_Device and not xfh.gpu_map_has_explicit_threadblocks(graph, me)
+        if me.schedule != dtypes.ScheduleType.GPU_Device:
+            return Refusal("The map does not have the GPU_Device schedule", me, me.schedule)
+        if xfh.gpu_map_has_explicit_threadblocks(graph, me):
+            return Refusal("The map already contains explicit thread-block maps", me)
+        return True
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> nodes.MapEntry:
         me = self.mapentry

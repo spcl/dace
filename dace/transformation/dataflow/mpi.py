@@ -8,6 +8,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -64,11 +65,11 @@ class MPITransformMap(transformation.SingleStateTransformation):
 
         # Check if the map is one-dimensional
         if map_entry.map.range.dims() != 1:
-            return False
+            return Refusal("The map does not have exactly one dimension", map_entry)
 
         # We cannot transform a map which is already of schedule type MPI
         if map_entry.map.schedule == dtypes.ScheduleType.MPI:
-            return False
+            return Refusal("The map already has the MPI schedule", map_entry)
 
         # We cannot transform a map which is already inside a MPI map, or in
         # another device
@@ -77,17 +78,19 @@ class MPITransformMap(transformation.SingleStateTransformation):
         parent = sdict[map_entry]
         while parent is not None:
             if parent.map.schedule not in schedule_whitelist:
-                return False
+                return Refusal(
+                    "The map is nested in a map whose schedule is neither Default nor Sequential", map_entry, parent
+                )
             parent = sdict[parent]
 
         # Dynamic map ranges not supported (will allocate dynamic memory)
         if has_dynamic_map_inputs(graph, map_entry):
-            return False
+            return Refusal("The range of the map depends on dynamic inputs", map_entry)
 
         # MPI schedules currently do not support WCR
         map_exit = graph.exit_node(map_entry)
         if any(e.data.wcr for e in graph.out_edges(map_exit)):
-            return False
+            return Refusal("An output of the map uses write-conflict resolution", map_entry)
 
         return True
 

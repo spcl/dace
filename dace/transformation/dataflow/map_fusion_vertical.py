@@ -11,6 +11,7 @@ from dace import data, dtypes, properties, subsets, symbolic, transformation
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -211,7 +212,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         expr_index: int,
         sdfg: dace.SDFG,
         permissive: bool = False,
-    ) -> bool:
+    ) -> bool | Refusal:
         """Tests if the matched Maps can be merged serially.
 
         The two Maps are mergeable iff:
@@ -241,7 +242,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             only_toplevel_maps=self.only_toplevel_maps,
         )
         if param_repl is None:
-            return False
+            return Refusal(
+                "The two maps differ in schedule or scope, are at the wrong nesting level, or have different ranges",
+                first_map_entry,
+                second_map_entry,
+            )
 
         # To ensures that the `{src,dst}_subset` are properly set, run initialization.
         #  See [issue 1708](https://github.com/spcl/dace/issues/1703)
@@ -269,7 +274,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             state=graph,
             sdfg=sdfg,
         ):
-            return False
+            return Refusal(
+                "The bodies of the two maps access the same container or one that is not transient",
+                first_map_entry,
+                second_map_entry,
+            )
 
         # Tests for read write conflicts of the two maps, this is only checking
         #  the data that goes through the scope nodes. `has_inner_read_write_dependency()`
@@ -281,7 +290,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             state=graph,
             sdfg=sdfg,
         ):
-            return False
+            return Refusal(
+                "Fusing the two maps could change the order of reads and writes of a container that both access",
+                first_map_entry,
+                second_map_entry,
+            )
 
         # Two maps can be serially fused if the node decomposition exists and
         #  at least one of the intermediate output sets is not empty. The state
@@ -294,10 +307,14 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             param_repl=param_repl,
         )
         if output_partition is None:
-            return False
+            return Refusal(
+                "An output of the first map can become neither an output nor an intermediate of the fused map",
+                first_map_exit,
+                second_map_entry,
+            )
         _, exclusive_outputs, shared_outputs = output_partition
         if not (exclusive_outputs or shared_outputs):
-            return False
+            return Refusal("No output of the first map is read by the second map", first_map_exit, second_map_entry)
 
         return True
 

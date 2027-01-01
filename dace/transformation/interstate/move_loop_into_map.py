@@ -15,6 +15,7 @@ from dace.sdfg.scope import ScopeTree
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.refusal import Refusal
 
 
 def fold(memlet_subset_ranges, itervar, lower, upper):
@@ -45,14 +46,14 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         step = loop_analysis.get_loop_stride(self.loop)
         itervar = self.loop.loop_variable
         if start is None or end is None or step is None or itervar is None:
-            return False
+            return Refusal("The start, end, step or variable of the loop could not be determined", self.loop)
 
         if step not in [-1, 1]:
-            return False
+            return Refusal("The step of the loop is neither 1 nor -1", step)
 
         # Body must contain a single state
         if len(self.loop.nodes()) != 1 or not isinstance(self.loop.nodes()[0], SDFGState):
-            return False
+            return Refusal("The loop body does not consist of exactly one state", self.loop)
         body: SDFGState = self.loop.nodes()[0]
 
         # Body must have only a single connected component
@@ -62,12 +63,12 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         # which is unlikely after simplification transformations. Alternatively, we could try to apply the
         # transformation to each component separately, but this would require a lot more checks.
         if len(list(nx.weakly_connected_components(body._nx))) > 1:
-            return False
+            return Refusal("The loop body has more than one connected component", body)
 
         # Check if body contains exactly one map
         maps = [node for node in body.nodes() if isinstance(node, nodes.MapEntry)]
         if len(maps) != 1:
-            return False
+            return Refusal("The loop body does not contain exactly one map", body)
 
         map_entry = maps[0]
         map_exit = body.exit_node(map_entry)
@@ -76,10 +77,12 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
 
         # Check for iteration variable in map and data descriptors
         if str(itervar) in map_entry.free_symbols:
-            return False
+            return Refusal("The range of the map depends on the loop variable", map_entry, itervar)
         for arr in read_set | write_set:
             if str(itervar) in set(map(str, sdfg.arrays[arr].free_symbols)):
-                return False
+                return Refusal(
+                    "The descriptor of a container in the loop body depends on the loop variable", arr, itervar
+                )
 
         # Check that everything else outside the Map is independent of the loop's itervar
         for e in body.edges():
@@ -90,7 +93,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if e.src is map_exit and isinstance(e.dst, nodes.AccessNode):
                 continue
             if str(itervar) in e.data.free_symbols:
-                return False
+                return Refusal("A memlet outside of the map depends on the loop variable", e.data, itervar)
             if isinstance(e.dst, nodes.AccessNode) and e.dst.data in read_set:
                 # NOTE: This is strict check that can be potentially relaxed.
                 # If some data written indirectly by the Map (i.e., it is not an immediate output of the MapExit) is
@@ -99,12 +102,15 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                 # likely that the simplification redundant array/copying transformations trigger first. If they don't,
                 # this is a good hint that there is a RW dependency.
                 if nx.has_path(body._nx, map_exit, e.dst):
-                    return False
+                    return Refusal(
+                        "A container that is computed from the output of the map is also read in the loop body",
+                        e.dst.data,
+                    )
         for n in body.nodes():
             if n in subgraph.nodes():
                 continue
             if str(itervar) in n.free_symbols:
-                return False
+                return Refusal("A node outside of the map depends on the loop variable", n, itervar)
 
         def test_subset_dependency(subset: sbs.Subset, mparams: set[int]) -> tuple[bool, list[int]]:
             dims = []
@@ -148,11 +154,19 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                                 access = body.memlet_path(e)[-1].dst
                             passed, dims = test_subset_dependency(subset, mparams)
                             if not passed:
-                                return False
+                                return Refusal(
+                                    "A subset in the map is not an injective index of the loop variable alone",
+                                    subset,
+                                    itervar,
+                                )
                             if dims:
                                 if access.data in data_dependency:
                                     if data_dependency[access.data] != dims:
-                                        return False
+                                        return Refusal(
+                                            "Accesses to a container use the loop variable in different dimensions",
+                                            access.data,
+                                            itervar,
+                                        )
                                 else:
                                     data_dependency[access.data] = dims
 

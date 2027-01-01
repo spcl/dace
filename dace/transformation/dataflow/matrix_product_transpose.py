@@ -10,6 +10,7 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -50,10 +51,14 @@ class MatrixProductTranspose(transformation.SingleStateTransformation):
         edges = graph.edges_between(_at, _a_times_b)
         # Enforce unique match
         if len(edges) != 1:
-            return False
+            return Refusal(
+                "The first transposed matrix is not connected to the matrix product by exactly one edge",
+                _at,
+                _a_times_b,
+            )
         _, _, _, dst_conn, _ = edges[0]
         if dst_conn != "_a":
-            return False
+            return Refusal("The first transposed matrix is not the left operand of the matrix product", _at, _a_times_b)
         return True
 
     def match_to_str(self, graph):

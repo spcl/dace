@@ -12,6 +12,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import rename_clashing_tasklet_connectors, replace_datadesc_names, replace_properties_dict
 from dace.sdfg.state import LoopRegion, ReturnBlock
 from dace.transformation import helpers, transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -86,11 +87,11 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
     def can_be_applied(self, state: SDFGState, expr_index, sdfg: SDFG, permissive=False):
         nested_sdfg = self.nested_sdfg
         if nested_sdfg.no_inline:
-            return False
+            return Refusal("The nested SDFG is marked as not to be inlined", nested_sdfg)
 
         # Not nested in scope
         if state.entry_node(nested_sdfg) is not None:
-            return False
+            return Refusal("The nested SDFG is inside a scope", nested_sdfg)
 
         # Must be
         # - connected to access nodes only
@@ -98,40 +99,48 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # - not use views inside
         for edge in state.in_edges(nested_sdfg):
             if edge.data.data is None:
-                return False
+                return Refusal("An edge into the nested SDFG carries no data", edge)
 
             if not isinstance(edge.src, nodes.AccessNode):
-                return False
+                return Refusal("An input of the nested SDFG does not come from an access node", edge)
 
             outer_desc = sdfg.arrays[edge.data.data]
             if isinstance(outer_desc, data.View):
-                return False
+                return Refusal("An input of the nested SDFG is a view", edge.data.data)
 
             # We can not compare shapes directly, we have to consider the symbol map
             #  for that. Clone the descriptor because the operation is inplace.
             inner_desc = nested_sdfg.sdfg.arrays[edge.dst_conn].clone()
             symbolic.safe_replace(nested_sdfg.symbol_mapping, lambda m: replace_properties_dict(inner_desc, m))
             if not self.same_layout(outer_desc, inner_desc):
-                return False
+                return Refusal(
+                    "An input container has another shape, strides or offset inside the nested SDFG",
+                    edge.data.data,
+                    edge.dst_conn,
+                )
 
         for edge in state.out_edges(nested_sdfg):
             if edge.data.data is None:
-                return False
+                return Refusal("An edge out of the nested SDFG carries no data", edge)
 
             if not isinstance(edge.dst, nodes.AccessNode):
-                return False
+                return Refusal("An output of the nested SDFG does not go to an access node", edge)
 
             outer_desc = sdfg.arrays[edge.data.data]
             if isinstance(outer_desc, data.View):
-                return False
+                return Refusal("An output of the nested SDFG is a view", edge.data.data)
 
             inner_desc = nested_sdfg.sdfg.arrays[edge.src_conn].clone()
             symbolic.safe_replace(nested_sdfg.symbol_mapping, lambda m: replace_properties_dict(inner_desc, m))
             if not self.same_layout(outer_desc, inner_desc):
-                return False
+                return Refusal(
+                    "An output container has another shape, strides or offset inside the nested SDFG",
+                    edge.data.data,
+                    edge.src_conn,
+                )
 
         if not helpers.isolate_nested_sdfg(state, nsdfg_node=nested_sdfg, test_if_applicable=True):
-            return False
+            return Refusal("The nested SDFG cannot be separated from the other nodes of its state", nested_sdfg)
 
         return True
 
