@@ -10,6 +10,7 @@ from dace.transformation import safe
 from dace.transformation.safe.states import (
     computations,
     merge_states,
+    move_to_earliest_state,
     move_to_prior_state,
     remove_empty_state,
 )
@@ -351,6 +352,105 @@ def test_move_to_prior_state_moves_what_can_move():
     check_mixed_result(sdfg)
 
 
+def make_chain_program(name: str) -> tuple[SDFG, list[SDFGState]]:
+    """
+    Builds an SDFG with three states in a row: ``B = A + 1`` and ``C = 2 * A``; then ``A = 3 * B``, which overwrites
+    what the first state read; then ``D = C + 10``, which only needs what the first state computed.
+    """
+    sdfg = SDFG(name)
+    for container in ("A", "B", "C", "D"):
+        sdfg.add_array(container, [N], dace.float64)
+    states = [sdfg.add_state(label) for label in ("produce", "overwrite", "consume")]
+    add_elementwise(states[0], "increment", "A", "B", "value + 1")
+    add_elementwise(states[0], "double", "A", "C", "2 * value")
+    add_elementwise(states[1], "overwrite", "B", "A", "3 * value")
+    add_elementwise(states[2], "consume", "C", "D", "value + 10")
+    for source, destination in zip(states, states[1:]):
+        sdfg.add_edge(source, destination, InterstateEdge())
+    sdfg.validate()
+    return sdfg, states
+
+
+def check_chain_result(sdfg: SDFG) -> None:
+    """Validates the SDFG of :func:`make_chain_program`, runs it and compares the outputs with the reference."""
+    sdfg.validate()
+    A = numpy.random.default_rng(41).random(8)
+    B, C, D = numpy.zeros(8), numpy.zeros(8), numpy.zeros(8)
+    original = A.copy()
+    sdfg(A=A, B=B, C=C, D=D, N=8)
+    assert numpy.allclose(B, original + 1)
+    assert numpy.allclose(C, 2 * original)
+    assert numpy.allclose(A, 3 * (original + 1))
+    assert numpy.allclose(D, 2 * original + 10)
+
+
+def test_move_to_earliest_state_passes_a_state():
+    """
+    The computation of the third state has nothing to do with the second state, and moves past it into the first.
+    The second state cannot follow: it overwrites ``A``, which the first state also reads to compute ``C``.
+    """
+    sdfg, states = make_chain_program("move_to_earliest_state_chain")
+    check_chain_result(sdfg)
+    (consume,) = computations(states[2])
+    assert move_to_earliest_state(states[2], consume) is states[0]
+    assert states[2].number_of_nodes() == 0
+    assert len([node for node in states[0].data_nodes() if node.data == "C"]) == 1
+    assert remove_empty_state(states[2]) is True
+    check_chain_result(sdfg)
+
+    (overwrite,) = computations(states[1])
+    before = serialize.dumps(sdfg.to_json())
+    refusal = move_to_earliest_state(states[1], overwrite)
+    assert "A use of a container in the prior state is not ordered before a write of it" in str(refusal)
+    assert not merge_states(states[0], states[1])
+    assert serialize.dumps(sdfg.to_json()) == before
+    assert sdfg.number_of_nodes() == 2
+
+
+def test_move_to_earliest_state_stops_after_a_conflict():
+    """The overwritten container is read in the last state: the computation stops behind the state that writes it."""
+    sdfg, states = make_chain_program("move_to_earliest_state_conflict")
+    final = sdfg.add_state_after(states[2], "final")
+    sdfg.add_array("E", [N], dace.float64)
+    add_elementwise(final, "copy_new", "A", "E", "value")
+    sdfg.validate()
+    (copy_new,) = computations(final)
+    # Reads what the second state writes: it joins that state, after the write
+    assert move_to_earliest_state(final, copy_new) is states[1]
+    assert len([node for node in states[1].data_nodes() if node.data == "A"]) == 1
+    sdfg.validate()
+
+
+def test_computation_crosses_an_edge_that_assigns_symbols():
+    """
+    An edge may assign a symbol that the computation does not use. A computation that uses the symbol, or that writes
+    what the assignment reads, stays behind the edge.
+    """
+    sdfg, states = make_chain_program("move_across_assignment")
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_scalar("flag", dace.int64, transient=True)
+    sdfg.edges_between(states[1], states[2])[0].data.assignments["k"] = "flag + 1"
+    states[2].add_mapped_tasklet(
+        "shift",
+        {"i": "0:N"},
+        {"value": Memlet("C[i]")},
+        "result = value + k",
+        {"result": Memlet("B[i]")},
+        external_edges=True,
+    )
+    set_flag = states[2].add_tasklet("set_flag", {}, {"result"}, "result = 7")
+    states[2].add_edge(set_flag, "result", states[2].add_write("flag"), None, Memlet("flag[0]"))
+    by_name = {str(computation): computation for computation in computations(states[2])}
+    assert "uses a symbol that the edge before its state assigns" in str(
+        move_to_earliest_state(states[2], by_name["shift_map[i=0:N]"])
+    )
+    assert "writes a container that the edge before its state reads" in str(
+        move_to_earliest_state(states[2], by_name["set_flag"])
+    )
+    assert move_to_earliest_state(states[2], by_name["consume_map[i=0:N]"]) is states[0]
+    assert sdfg.number_of_nodes() == 3
+
+
 def test_remove_empty_state():
     sdfg, states = make_program("remove_empty_state")
     assert "The state is not empty" in str(remove_empty_state(states[1]))
@@ -435,6 +535,9 @@ if __name__ == "__main__":
     test_merge_states_orders_a_read_through_a_view()
     test_merge_states_refuses_one_view_name_for_different_data()
     test_move_to_prior_state_moves_what_can_move()
+    test_move_to_earliest_state_passes_a_state()
+    test_move_to_earliest_state_stops_after_a_conflict()
+    test_computation_crosses_an_edge_that_assigns_symbols()
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()

@@ -7,6 +7,7 @@ state only through containers (a tasklet, a library node, a nested SDFG or a who
 a copy between two access nodes).
 
 * :func:`move_to_prior_state` moves one computation of a state into the state that runs directly before it;
+* :func:`move_to_earliest_state` moves it as far towards the start of a chain of states as it can go;
 * :func:`remove_empty_state` takes a state without nodes out of its control flow region;
 * :func:`merge_states` makes one state of two that always run one after the other, by moving every computation of
   the second state and removing what is left of it.
@@ -30,6 +31,7 @@ from dace import SDFGState, data
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import StateSubgraphView
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.composition import transactional
 
@@ -338,6 +340,27 @@ class StateUses:
                 self.side_effects = True
 
 
+def edge_before(state: SDFGState) -> gr.Edge | Refusal:
+    """
+    Finds the edge over which a state is always entered, from a state that always continues with it.
+
+    :param state: The state.
+    :return: The edge from the prior state, or the reason for which there is none.
+    """
+    graph = state.parent_graph
+    entering = graph.in_edges(state)
+    if len(entering) != 1:
+        return Refusal("The state is not reached by exactly one edge", state)
+    edge = entering[0]
+    if not isinstance(edge.src, SDFGState) or edge.src is state:
+        return Refusal("The block before the state is not another state", state, edge.src)
+    if graph.out_degree(edge.src) != 1:
+        return Refusal("The state is not the only block after the one before it", edge.src, state)
+    if not edge.data.is_unconditional():
+        return Refusal("The edge between the states has a condition", edge.data)
+    return edge
+
+
 def prior_state(state: SDFGState) -> SDFGState | Refusal:
     """
     Finds the state that always runs directly before a state, with nothing in between.
@@ -345,21 +368,12 @@ def prior_state(state: SDFGState) -> SDFGState | Refusal:
     :param state: The state.
     :return: The prior state, or the reason for which there is none.
     """
-    graph = state.parent_graph
-    entering = graph.in_edges(state)
-    if len(entering) != 1:
-        return Refusal("The state is not reached by exactly one edge", state)
-    edge = entering[0]
-    first = edge.src
-    if not isinstance(first, SDFGState) or first is state:
-        return Refusal("The block before the state is not another state", state, first)
-    if graph.out_degree(first) != 1:
-        return Refusal("The state is not the only block after the one before it", first, state)
-    if not edge.data.is_unconditional():
-        return Refusal("The edge between the states has a condition", edge.data)
+    edge = edge_before(state)
+    if isinstance(edge, Refusal):
+        return edge
     if edge.data.assignments:
         return Refusal("The edge between the states assigns symbols", edge.data)
-    return first
+    return edge.src
 
 
 def container_refusal(state: SDFGState, name: str) -> Refusal | None:
@@ -378,6 +392,207 @@ def container_refusal(state: SDFGState, name: str) -> Refusal | None:
     return None
 
 
+class Move:
+    """
+    What a computation uses, collected once before it moves.
+
+    :param computation: The computation, in the state that it is part of.
+    """
+
+    def __init__(self, computation: Computation) -> None:
+        state = computation.state
+        self.computation = computation
+        self.state = state
+        self.nodes = computation.all_nodes()
+        self.reads = computation.reads()
+        self.writes = computation.writes()
+        self.read_nodes = list(dict.fromkeys(edge.src for edge in self.reads))
+        self.written_nodes = list(dict.fromkeys(edge.dst for edge in self.writes))
+        self.read_containers = {node.data.split(".")[0] for node in self.read_nodes}
+        self.written_containers = {node.data.split(".")[0] for node in self.written_nodes}
+        self.inner_containers = {
+            node.data.split(".")[0]
+            for node in self.nodes
+            if isinstance(node, nodes.AccessNode) and not is_view_node(state, node)
+        }
+        self.containers = self.read_containers | self.written_containers | self.inner_containers
+        self.side_effects = any(
+            isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg) for node in self.nodes
+        )
+        subgraph = StateSubgraphView(state, self.nodes + self.read_nodes + self.written_nodes)
+        self.symbols = {str(symbol) for symbol in subgraph.used_symbols(all_symbols=True)}
+        self.views: dict[str, set[tuple[str, str, bool]]] = {}
+        self.refusal: Refusal | None = None
+        for name in sorted(self.containers):
+            self.refusal = self.refusal or container_refusal(state, name)
+        for node in self.nodes:
+            if is_view_node(state, node):
+                edge = sdutil.get_view_edge(state, node)
+                path = state.memlet_path(edge) if edge is not None else []
+                viewed = None if edge is None else path[0].src if edge.dst is node else path[-1].dst
+                if not isinstance(viewed, nodes.AccessNode):
+                    self.refusal = Refusal("A view of the computation is not connected to an access node", node)
+                    break
+                self.views.setdefault(node.data, set()).add((viewed.data, str(edge.data), edge.dst is node))
+
+
+def crossing_refusal(edge: gr.Edge, move: Move) -> Refusal | None:
+    """
+    Gives the reason for which a computation cannot run before an edge between two states instead of after it.
+
+    The edge may assign symbols. The computation must not use a symbol that the edge assigns, and must not write a
+    container that an assignment reads.
+
+    :param edge: An unconditional edge between two states.
+    :param move: The uses of the computation.
+    :return: The reason, or None.
+    """
+    assigned = set(edge.data.assignments)
+    if assigned & move.symbols:
+        return Refusal(
+            "The computation uses a symbol that the edge before its state assigns", *sorted(assigned & move.symbols)
+        )
+    read = edge.data.read_symbols() & (move.written_containers | move.inner_containers)
+    if read:
+        return Refusal("The computation writes a container that the edge before its state reads", *sorted(read))
+    return None
+
+
+def independence_refusal(uses: StateUses, move: Move) -> Refusal | None:
+    """
+    Gives the reason for which a computation may not be run before a whole state instead of after it.
+
+    :param uses: What the state uses.
+    :param move: The uses of the computation.
+    :return: None if the computation and the state have nothing to do with each other, else the reason.
+    """
+    state = uses.state
+    if isinstance(uses.views, Refusal):
+        return uses.views
+    if move.refusal is not None:
+        return move.refusal
+    if uses.side_effects and move.side_effects:
+        return Refusal("The computation and the state have side effects, which have an order", state)
+    for name in uses.access_nodes:
+        refusal = container_refusal(state, name)
+        if refusal is not None:
+            return refusal
+    for name in sorted(move.views):
+        if name in uses.views and uses.views[name] != move.views[name]:
+            return Refusal("A view of one name stands for different data in the two states", name)
+    for name in sorted(move.containers & set(uses.access_nodes)):
+        if name in move.written_containers or name in move.inner_containers:
+            return Refusal("The computation writes a container that the state uses", name, state)
+        if any(state.in_degree(node) > 0 for node in uses.access_nodes[name]):
+            return Refusal("The computation reads a container that the state writes", name, state)
+    return None
+
+
+@transactional
+def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | Refusal:
+    """
+    Takes a computation out of its state and puts it at the end of a state that runs earlier, after everything in
+    that state that it conflicts with. Whether the computation may pass what lies between the two states is for the
+    caller to check.
+
+    :param first: The state that the computation moves into.
+    :param move: The uses of the computation.
+    :param uses: What the state that the computation moves into uses; it is updated.
+    :return: True, or the reason for which the computation has no place in the state.
+    """
+    state = move.state
+    if isinstance(uses.views, Refusal):
+        return uses.views
+    if move.refusal is not None:
+        return move.refusal
+    if uses.side_effects and move.side_effects:
+        return Refusal("The computation and the prior state have side effects, which one state would not keep in order")
+    for name in sorted(uses.access_nodes):
+        refusal = container_refusal(state, name)
+        if refusal is not None:
+            return refusal
+    for name in sorted(move.views):
+        if uses.views.setdefault(name, move.views[name]) != move.views[name] or len(move.views[name]) != 1:
+            return Refusal("A view of one name stands for different data in the two states", name)
+
+    # Where the computation attaches, and which uses of the prior state have to be over before it starts
+    read_nodes, written_nodes = move.read_nodes, move.written_nodes
+    attach: dict[nodes.AccessNode, nodes.AccessNode] = {}
+    earlier_ends: dict[str, list[nodes.Node]] = {}
+    for name in sorted(move.containers & set(uses.access_nodes)):
+        prior_nodes = uses.access_nodes[name]
+        prior_writes = any(first.in_degree(node) > 0 for node in prior_nodes)
+        if not prior_writes and name not in move.written_containers and name not in move.inner_containers:
+            continue
+        if name in move.inner_containers:
+            return Refusal("A container that both states use and one of them writes is used in a scope", name)
+        own_nodes = [node for node in read_nodes + written_nodes if node.data.split(".")[0] == name]
+        if any(node.data != name for node in prior_nodes + own_nodes):
+            return Refusal("The states share a member of a structure that one of them writes", name)
+        if any(first.entry_node(node) is not None for node in prior_nodes):
+            return Refusal("A container that both states use and one of them writes is used in a scope", name)
+        last = last_access_node(first, prior_nodes)
+        if name in move.read_containers:
+            if last is None and prior_writes:
+                return Refusal(
+                    "The prior state has no access node of a container that comes after all its writes", name
+                )
+            for node in read_nodes:
+                if node.data == name and last is not None:
+                    attach[node] = last
+        if name in move.written_containers:
+            accesses = Accesses(first, prior_nodes)
+            earlier_ends[name] = list(dict.fromkeys(accesses.read_ends + accesses.write_ends))
+
+    # Move the nodes. An access node that the rest of the state still uses stays, and the computation gets another.
+    own_edges: dict[gr.MultiConnectorEdge, None] = dict.fromkeys(move.reads + move.writes)
+    for node in move.nodes:
+        for edge in state.out_edges(node):
+            own_edges[edge] = None
+    joined = set(attach.values())
+    for node in read_nodes + written_nodes:
+        if node in attach:
+            continue
+        remaining = [edge for edge in state.all_edges(node) if edge not in own_edges]
+        attach[node] = copy.deepcopy(node) if remaining else node
+    added = [node for node in dict.fromkeys(attach.values()) if node not in joined]
+    for node in move.nodes + added:
+        if isinstance(node, nodes.NestedSDFG):
+            node.sdfg.parent = first
+        first.add_node(node)
+    for edge in own_edges:
+        first.add_edge(
+            attach.get(edge.src, edge.src), edge.src_conn, attach.get(edge.dst, edge.dst), edge.dst_conn, edge.data
+        )
+    for edge in own_edges:
+        state.remove_edge(edge)
+    for node in move.nodes:
+        state.remove_node(node)
+    for node in dict.fromkeys(read_nodes + written_nodes):
+        if state.degree(node) == 0:
+            state.remove_node(node)
+    uses.add(move.nodes + added)
+
+    # Every earlier use of a container that the computation writes must lead to the node that writes it
+    reaching: dict[nodes.Node, set[nodes.Node]] = {}
+    for edge in move.writes:
+        name = edge.dst.data.split(".")[0]
+        if name not in earlier_ends:
+            continue
+        begin = attach.get(edge.src, edge.src)
+        if isinstance(begin, nodes.ExitNode):
+            begin = first.entry_node(begin)
+        if begin not in reaching:
+            reaching[begin] = networkx.ancestors(first.nx, begin) | {begin}
+        for end in earlier_ends[name]:
+            if end not in reaching[begin]:
+                return Refusal(
+                    "A use of a container in the prior state is not ordered before a write of it", name, end, begin
+                )
+    move.computation.state = first
+    return True
+
+
 @transactional
 def move_to_prior_state(
     state: SDFGState, computation: Computation, prior_uses: StateUses | None = None
@@ -385,8 +600,9 @@ def move_to_prior_state(
     """
     Moves a computation of a state into the state that always runs directly before it.
 
-    In its own state, the computation must be one that nothing has to run before. In the prior state, it has to run
-    after everything it conflicts with, which only paths ensure:
+    In its own state, the computation must be one that nothing has to run before. The edge between the states may
+    assign symbols that the computation does not use, from containers that it does not write. In the prior state,
+    the computation has to run after everything it conflicts with, which only paths ensure:
 
     * where the prior state writes a container that the computation reads, the computation reads from the access
       node that all other access nodes of the container in the prior state lead to;
@@ -401,125 +617,76 @@ def move_to_prior_state(
     :param prior_uses: What the prior state uses, if the caller keeps track of it over several moves; it is updated.
     :return: True, or the reason for which the computation stays.
     """
-    first = prior_state(state)
-    if isinstance(first, Refusal):
-        return first
+    edge = edge_before(state)
+    if isinstance(edge, Refusal):
+        return edge
     if computation.state is not state:
         return Refusal("The computation is not part of the state", state)
     if not computation.is_source():
         return Refusal("The computation reads what another computation of its state writes", computation)
-    uses = prior_uses if prior_uses is not None else StateUses(first)
-    if isinstance(uses.views, Refusal):
-        return uses.views
+    move = Move(computation)
+    refusal = crossing_refusal(edge, move)
+    if refusal is not None:
+        return refusal
+    return place_computation(edge.src, move, prior_uses if prior_uses is not None else StateUses(edge.src))
 
-    moved = computation.all_nodes()
-    if uses.side_effects and any(
-        isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg) for node in moved
-    ):
-        return Refusal("The computation and the prior state have side effects, which one state would not keep in order")
-    reads, writes = computation.reads(), computation.writes()
-    read_nodes = list(dict.fromkeys(edge.src for edge in reads))
-    written_nodes = list(dict.fromkeys(edge.dst for edge in writes))
-    inner_containers = {
-        node.data.split(".")[0]
-        for node in moved
-        if isinstance(node, nodes.AccessNode) and not is_view_node(state, node)
-    }
-    read_containers = {node.data.split(".")[0] for node in read_nodes}
-    written_containers = {node.data.split(".")[0] for node in written_nodes}
-    for name in sorted(set(uses.access_nodes) | read_containers | written_containers | inner_containers):
-        refusal = container_refusal(state, name)
-        if refusal is not None:
-            return refusal
 
-    # A view name of the computation must stand for the same data where the prior state uses the name
-    for node in moved:
-        if is_view_node(state, node):
-            edge = sdutil.get_view_edge(state, node)
-            if edge is None:
-                return Refusal("A view does not say which data it is a view of", node)
-            path = state.memlet_path(edge)
-            viewed = path[0].src if edge.dst is node else path[-1].dst
-            if not isinstance(viewed, nodes.AccessNode):
-                return Refusal("A view is not connected to an access node", node)
-            description = {(viewed.data, str(edge.data), edge.dst is node)}
-            if uses.views.setdefault(node.data, description) != description:
-                return Refusal("A view of one name stands for different data in the two states", node.data)
+@transactional
+def move_to_earliest_state(
+    state: SDFGState, computation: Computation, uses: dict[SDFGState, StateUses] | None = None
+) -> SDFGState | Refusal:
+    """
+    Moves a computation of a state into the earliest state of the chain of states before it that it can reach.
 
-    # Where the computation attaches, and which uses of the prior state have to be over before it starts
-    attach: dict[nodes.AccessNode, nodes.AccessNode] = {}
-    earlier_ends: dict[str, list[nodes.Node]] = {}
-    for name in sorted((read_containers | written_containers | inner_containers) & set(uses.access_nodes)):
-        prior_nodes = uses.access_nodes[name]
-        prior_writes = any(first.in_degree(node) > 0 for node in prior_nodes)
-        if not prior_writes and name not in written_containers and name not in inner_containers:
+    This is what repeating :func:`move_to_prior_state` does, in one step: the computation passes every state that it
+    has nothing to do with (neither writes what the other uses, and at most one has side effects), and every edge
+    that it may cross. It stops in the first state that it conflicts with, if that state has a place for it, and
+    otherwise in the state after that one. The states that it passes are only looked up, not changed.
+
+    :param state: The state that contains the computation.
+    :param computation: The computation, one of :func:`computations` of the state.
+    :param uses: What the states of the chain use, if the caller keeps track of it over several moves; it is
+                 filled and updated.
+    :return: The state that the computation moved into, or the reason for which it stays where it is.
+    """
+    if computation.state is not state:
+        return Refusal("The computation is not part of the state", state)
+    if not computation.is_source():
+        return Refusal("The computation reads what another computation of its state writes", computation)
+    known = uses if uses is not None else {}
+    move = Move(computation)
+    landing: SDFGState | None = None
+    stopped: Refusal | None = None
+    current = state
+    while stopped is None:
+        edge = edge_before(current)
+        if isinstance(edge, Refusal):
+            stopped = edge
+            break
+        stopped = crossing_refusal(edge, move)
+        if stopped is not None:
+            break
+        candidate = edge.src
+        if candidate not in known:
+            known[candidate] = StateUses(candidate)
+        stopped = independence_refusal(known[candidate], move)
+        if stopped is None:
+            landing = current = candidate
             continue
-        if name in inner_containers:
-            return Refusal("A container that both states use and one of them writes is used in a scope", name)
-        own_nodes = [node for node in read_nodes + written_nodes if node.data.split(".")[0] == name]
-        if any(node.data != name for node in prior_nodes + own_nodes):
-            return Refusal("The states share a member of a structure that one of them writes", name)
-        if any(first.entry_node(node) is not None for node in prior_nodes):
-            return Refusal("A container that both states use and one of them writes is used in a scope", name)
-        last = last_access_node(first, prior_nodes)
-        if name in read_containers:
-            if last is None and prior_writes:
-                return Refusal(
-                    "The prior state has no access node of a container that comes after all its writes", name
-                )
-            for node in read_nodes:
-                if node.data == name and last is not None:
-                    attach[node] = last
-        if name in written_containers:
-            accesses = Accesses(first, prior_nodes)
-            earlier_ends[name] = list(dict.fromkeys(accesses.read_ends + accesses.write_ends))
-
-    # Move the nodes. An access node that the rest of the state still uses stays, and the computation gets another.
-    own_edges: dict[gr.MultiConnectorEdge, None] = dict.fromkeys(reads + writes)
-    for node in moved:
-        for edge in state.out_edges(node):
-            own_edges[edge] = None
-    joined = set(attach.values())
-    for node in read_nodes + written_nodes:
-        if node in attach:
-            continue
-        remaining = [edge for edge in state.all_edges(node) if edge not in own_edges]
-        attach[node] = copy.deepcopy(node) if remaining else node
-    added = [node for node in dict.fromkeys(attach.values()) if node not in joined]
-    for node in moved + added:
-        if isinstance(node, nodes.NestedSDFG):
-            node.sdfg.parent = first
-        first.add_node(node)
-    for edge in own_edges:
-        first.add_edge(
-            attach.get(edge.src, edge.src), edge.src_conn, attach.get(edge.dst, edge.dst), edge.dst_conn, edge.data
-        )
-    for edge in own_edges:
-        state.remove_edge(edge)
-    for node in moved:
-        state.remove_node(node)
-    for node in dict.fromkeys(read_nodes + written_nodes):
-        if state.degree(node) == 0:
-            state.remove_node(node)
-    uses.add(moved + added)
-
-    # Every earlier use of a container that the computation writes must lead to the node that writes it
-    reaching: dict[nodes.Node, set[nodes.Node]] = {}
-    for edge in writes:
-        name = edge.dst.data.split(".")[0]
-        if name not in earlier_ends:
-            continue
-        begin = attach.get(edge.src, edge.src)
-        if isinstance(begin, nodes.ExitNode):
-            begin = first.entry_node(begin)
-        if begin not in reaching:
-            reaching[begin] = networkx.ancestors(first.nx, begin) | {begin}
-        for end in earlier_ends[name]:
-            if end not in reaching[begin]:
-                return Refusal(
-                    "A use of a container in the prior state is not ordered before a write of it", name, end, begin
-                )
-    return True
+        placed = place_computation(candidate, move, known[candidate])
+        if placed is True:
+            known.pop(state, None)
+            return candidate
+        stopped = Refusal("The computation conflicts with a state that has no place for it", candidate, cause=placed)
+        known.pop(candidate, None)
+        move = Move(computation)
+    if landing is None:
+        return Refusal("The computation cannot move to an earlier state", computation, cause=stopped)
+    placed = place_computation(landing, move, known[landing])
+    if placed is not True:
+        return Refusal("The computation has no place in a state that it has nothing to do with", landing, cause=placed)
+    known.pop(state, None)
+    return landing
 
 
 @transactional
