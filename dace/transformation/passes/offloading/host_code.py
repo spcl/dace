@@ -50,8 +50,8 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
 
 
 def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str]) -> OrderedSet[nodes.Node]:
-    """The nodes outside every map that must stay on the host: callbacks, the maps of ``host_maps``, and all code that
-    uses ``host_data``."""
+    """The nodes outside every map that must stay on the host: code that only the host can run, the maps of ``host_maps``,
+    and all code that uses ``host_data``."""
     locations = Locations(sdfg)
     callbacks = helpers.callback_symbol_names(sdfg)
     kept: OrderedSet[nodes.Node] = OrderedSet()
@@ -62,7 +62,7 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
                 continue
             end = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
             used = locations.used_by(state, node) | data_of([*state.in_edges(node), *state.out_edges(end)])
-            if used & names or helpers.is_callback_tasklet(node, callbacks) or node.guid in host_maps:
+            if used & names or helpers.must_run_on_host(node, callbacks) or node.guid in host_maps:
                 kept.add(node)
     return kept
 

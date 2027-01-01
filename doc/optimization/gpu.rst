@@ -31,6 +31,10 @@ program. The method runs two passes. Then it simplifies and validates the SDFG.
        control flow. It inserts a copy where the program needs an array on the other side. An array that nothing writes is
        copied once, at the start.
 
+Some code always stays on the host: callbacks, tasklets outside every map with ``side_effects=True``, and communication
+nodes without an NCCL implementation. The other communication nodes use buffers on the device. With the MPI
+implementation, they need a GPU-aware MPI library.
+
 **Arguments**: You choose the storage of each argument. An argument in host memory gets a copy on the device if a kernel
 uses it. The copy of ``A`` is called ``gpu_A``, with a number at the end if the program already uses that name. Kernels
 use an argument in ``GPU_Global`` storage directly. You can call a nested program with a slice or a reshaped array.

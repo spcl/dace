@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, symbolic
+from dace.libraries.comm.nodes.node import BUFFER_CONNECTORS, CommNode
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
@@ -32,6 +33,24 @@ def is_callback_tasklet(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
     # The Python frontend keeps callbacks in order through these connectors
     ordered = {"__istate", "__ostate"} & (node.in_connectors.keys() | node.out_connectors.keys())
     return bool(ordered or symbolic.symbols_in_code(node.code.as_string, callbacks))
+
+
+def must_run_on_host(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
+    """Checks for a callback, a tasklet with side effects, and a communication node without an implementation for device
+    memory."""
+    if isinstance(node, CommNode):
+        return "NCCL" not in node.implementations
+    return is_callback_tasklet(node, callbacks) or (isinstance(node, nodes.Tasklet) and bool(node.side_effects))
+
+
+def host_operands(state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
+    """The data that a communication node always uses on the host, such as ranks, tags and requests."""
+    if not isinstance(node, CommNode):
+        return OrderedSet()
+    ends = [(edge, edge.dst_conn if edge.dst is node else edge.src_conn) for edge in state.all_edges(node)]
+    return OrderedSet(
+        edge.data.data for edge, connector in ends if not edge.data.is_empty() and connector not in BUFFER_CONNECTORS
+    )
 
 
 def is_kernel(node: nodes.Node | None) -> bool:
@@ -117,6 +136,8 @@ def scalars_written_by_kernels(sdfg: SDFG) -> OrderedSet[str]:
         for kernel in kernels_of(state):
             for edge in state.out_edges(state.exit_node(kernel) if isinstance(kernel, nodes.MapEntry) else kernel):
                 if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
+                    continue
+                if edge.data.data in host_operands(state, kernel):
                     continue
                 access = sdutil.get_last_view_node(state, edge.dst) or edge.dst
                 if isinstance(access.desc(sdfg), data.Scalar):

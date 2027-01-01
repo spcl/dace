@@ -35,7 +35,7 @@ from dace.transformation.passes.simplification.control_flow_raising import Contr
 class PrepareForOffloading(ppl.Pass):
     """Creates the kernels and separates them from host code. ``OffloadToGPU`` can then place the data.
 
-    * Each outermost map and library node becomes a kernel, unless an option or a callback keeps it on the host.
+    * Each outermost map and library node becomes a kernel, unless an option or its code keeps it on the host.
     * A launching map becomes a loop, see ``launching_maps.py``.
     * A tasklet that shares data with a kernel of its state becomes a kernel with one iteration. In a loop, sharing
       an array that the loop writes with any kernel of the outermost loop is enough. A tasklet that uses a scalar written

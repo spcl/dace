@@ -34,6 +34,9 @@ class Locations:
             if isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.Tasklet)):
                 side = wants.gpu if helpers.is_kernel(node) else wants.cpu
                 side.update(self.used_by(state, node))
+                wants.cpu.update(
+                    name for name in helpers.host_operands(state, node) if helpers.is_array(name, self.sdfg)
+                )
             elif not isinstance(node, nodes.AccessNode):
                 raise NotImplementedError(f"cannot offload the {type(node).__name__} {node} in state {state}")
         if wants.gpu & wants.cpu:
@@ -44,14 +47,14 @@ class Locations:
         return wants
 
     def used_by(self, state: SDFGState, node: nodes.MapEntry | nodes.CodeNode) -> OrderedSet[str]:
-        """The arrays that a tasklet, a library node or the scope of a map accesses."""
+        """The arrays that a tasklet, a library node or the scope of a map accesses, without its host operands."""
         end = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
         used = get_data_used_by_access_nodes(self.sdfg, state, node, downstream=False)
         used |= get_data_used_by_access_nodes(self.sdfg, state, end, downstream=True)
         if isinstance(node, nodes.MapEntry):
             for inner in state.scope_subgraph(node, include_entry=False, include_exit=False).data_nodes():
                 used |= get_data_used_by_access_nodes(self.sdfg, state, inner, downstream=True)
-        return used
+        return used - helpers.host_operands(state, node)
 
     def of_states(self) -> dict[SDFGState, Wants]:
         """The containers that every state needs on each side.

@@ -5,6 +5,7 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, symbolic
+from dace.libraries.comm.nodes.node import CommNode
 from dace.libraries.standard import nodes as stdnodes
 from dace.sdfg import SDFG, nodes
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
@@ -82,7 +83,7 @@ def is_small(entry: nodes.MapEntry, sdfg: SDFG, small_map_size: int) -> bool:
 
 def is_device_wide_libnode(node: nodes.Node) -> bool:
     """Checks for a library node with an expansion that only host code can issue."""
-    return (
+    return isinstance(node, CommNode) or (
         isinstance(node, nodes.LibraryNode)
         and not isinstance(node, (stdnodes.CopyLibraryNode, stdnodes.FillLibraryNode))
         and node.implementation is not None
