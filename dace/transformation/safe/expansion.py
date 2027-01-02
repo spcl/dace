@@ -73,8 +73,16 @@ def edge_record(state: SDFGState, edge: Any) -> tuple[int, str | None, int, str 
     return (id(edge.src), edge.src_conn, id(edge.dst), edge.dst_conn, id(edge.data), str(edge.data))
 
 
-def block_record(block: ControlFlowBlock) -> Any:
-    """Describes a control flow block by what it contains, without looking into nested SDFGs."""
+def block_record(block: ControlFlowBlock, expanded: SDFGState) -> Any:
+    """
+    Describes a control flow block by what it contains, without looking into nested SDFGs.
+
+    :param block: The block.
+    :param expanded: The state of the library node, wherever it is inside of the block: its contents are left out.
+    :return: A value that is equal for a block that did not change.
+    """
+    if block is expanded:
+        return (id(block), [], [])
     if isinstance(block, SDFGState):
         return (
             id(block),
@@ -85,13 +93,13 @@ def block_record(block: ControlFlowBlock) -> Any:
         return (
             id(block),
             [
-                (None if condition is None else condition.as_string, block_record(branch))
+                (None if condition is None else condition.as_string, block_record(branch, expanded))
                 for condition, branch in block.branches
             ],
             [],
         )
     if isinstance(block, ControlFlowRegion):
-        contained = [block_record(inner) for inner in block.nodes()]
+        contained = [block_record(inner, expanded) for inner in block.nodes()]
         between = [
             (id(edge.src), id(edge.dst), id(edge.data), edge.data.condition.as_string, str(edge.data.assignments))
             for edge in block.edges()
@@ -143,8 +151,7 @@ class Snapshot:
         self.symbols = dict(sdfg.symbols)
         self.constants = {name: id(value) for name, value in sdfg.constants_prop.items()}
         self.code = (str(sdfg.global_code), str(sdfg.init_code), str(sdfg.exit_code))
-        self.other_blocks = [block_record(block) for block in sdfg.nodes() if block is not state]
-        self.interstate = block_record(sdfg)[2]
+        self.blocks = block_record(sdfg, state)
 
     def refusal(self) -> Refusal | None:
         """
@@ -201,10 +208,8 @@ class Snapshot:
                 return Refusal("A constant of the SDFG was removed or changed", name)
         if (str(sdfg.global_code), str(sdfg.init_code), str(sdfg.exit_code)) != self.code:
             return Refusal("The global, init or exit code of the SDFG was changed")
-        if [block_record(block) for block in sdfg.nodes() if block is not state] != self.other_blocks:
-            return Refusal("Another block of the SDFG was changed")
-        if block_record(sdfg)[2] != self.interstate:
-            return Refusal("The edges between the blocks of the SDFG were changed")
+        if block_record(sdfg, state) != self.blocks:
+            return Refusal("Another block of the SDFG, or an edge between its blocks, was changed")
         return None
 
 

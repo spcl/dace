@@ -7,6 +7,7 @@ import pytest
 import dace
 from dace import SDFG, Memlet, SDFGState, library
 from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion
 from dace.transformation.safe.expansion import ExpansionContractError, checking_expansions
 from dace.transformation.transformation import ExpandTransformation
 
@@ -78,6 +79,19 @@ class DropsTheOrder(ExpandTransformation):
         return parent_state.add_tasklet("fill", {}, {"_out"}, "_out = 1")
 
 
+@library.expansion
+class ChangesAnotherState(ExpandTransformation):
+    """Like :class:`KeepsTheContract`, but also adds a node to another state of the SDFG."""
+
+    environments = []
+
+    @staticmethod
+    def expansion(node: nodes.LibraryNode, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
+        other = next(state for state in parent_sdfg.states() if state is not parent_state)
+        other.add_tasklet("added", {}, {}, "pass")
+        return KeepsTheContract.expansion(node, parent_state, parent_sdfg)
+
+
 @library.node
 class Doubling(nodes.LibraryNode):
     """Writes twice its input to its output."""
@@ -87,6 +101,7 @@ class Doubling(nodes.LibraryNode):
         "container": ChangesAContainer,
         "other": ReadsSomethingElse,
         "order": DropsTheOrder,
+        "other_state": ChangesAnotherState,
     }
     default_implementation = "kept"
 
@@ -125,6 +140,28 @@ def test_expansion_that_keeps_the_contract():
     outputs = {name: numpy.zeros(4) for name in ("B", "D")}
     sdfg(A=A, C=A + 1, **outputs)
     assert numpy.allclose(outputs["B"], 2 * A) and numpy.allclose(outputs["D"], A + 1)
+
+
+def test_expansion_inside_of_a_loop():
+    """The loop around the state of the library node is not another block that the expansion changed."""
+    sdfg, node = make_program("expansion_contract_in_a_loop")
+    state = sdfg.nodes()[0]
+    loop = LoopRegion("loop", "step < 2", "step", "step = 0", "step = step + 1")
+    sdfg.remove_node(state)
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_node(state, is_start_block=True)
+    sdfg.validate()
+    with checking_expansions(strict=True) as found:
+        sdfg.expand_library_nodes()
+    assert found == []
+
+    # A change to a state next to the state of the library node is still found
+    sdfg, node = make_program("expansion_contract_other_state")
+    node.implementation = "other_state"
+    sdfg.add_state_after(sdfg.nodes()[0], "after")
+    with checking_expansions() as found:
+        sdfg.expand_library_nodes()
+    assert "Another block of the SDFG, or an edge between its blocks, was changed" in str(found[0][1])
 
 
 def test_expansion_that_changes_a_container():
@@ -169,6 +206,7 @@ def test_nothing_is_checked_without_the_request():
 
 if __name__ == "__main__":
     test_expansion_that_keeps_the_contract()
+    test_expansion_inside_of_a_loop()
     test_expansion_that_changes_a_container()
     test_expansion_that_reads_something_else()
     test_expansion_that_drops_an_order()
