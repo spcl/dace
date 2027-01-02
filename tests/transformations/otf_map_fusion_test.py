@@ -8,7 +8,6 @@ import dace
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation.dataflow import MapCollapse, MapExpansion, OTFMapFusion
 from dace.transformation.dataflow.otf_map_fusion import advanced_replace
-from dace.transformation.interstate import StateFusionExtended
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -382,10 +381,8 @@ def undefined_subset(A: dace.float64[10], B: dace.float64[10]):
 
 
 def test_undefined_subset():
-    # The second map reads elements of ``tmp`` that the first map does not write. Simplification sees that nothing
-    # reads what the first map writes and removes it, so the two maps are brought into one state without it.
-    sdfg = undefined_subset.to_sdfg(simplify=False)
-    sdfg.apply_transformations_repeated(StateFusionExtended)
+    sdfg = undefined_subset.to_sdfg()
+    sdfg.simplify()
     assert count_maps(sdfg) == 2
 
     sdfg.apply_transformations(OTFMapFusion)

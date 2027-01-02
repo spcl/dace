@@ -1,6 +1,7 @@
 # Copyright 2019-2027 ETH Zurich and the DaCe authors. All rights reserved.
 """State fusion transformation"""
 
+from dace.config import Config
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion
@@ -54,6 +55,13 @@ class StateFusion(transformation.TransactionalMultiStateTransformation):
         edges = graph.edges_between(first_state, second_state)
         if len(edges) != 1:
             return Refusal("The two states are not connected by exactly one edge", first_state, second_state)
+        if Config.get_bool("frontend", "dont_fuse_callbacks"):
+            for node in first_state.data_nodes() + second_state.data_nodes():
+                if node.data == "__pystate":
+                    return Refusal(
+                        "A state contains a Python callback, and the configuration does not allow fusing callbacks",
+                        node,
+                    )
         for name in list(edges[0].data.assignments):
             moved = safe_names.move_assignment_before_state(edges[0], name)
             if isinstance(moved, Refusal):

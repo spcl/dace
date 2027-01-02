@@ -625,19 +625,30 @@ def test_merge_states_refuses_the_head_of_a_cycle():
     assert serialize.dumps(sdfg.to_json()) == before
 
 
-def test_merge_states_refuses_side_effects():
-    """What a side effect sees or changes is not in the dataflow, so it keeps its state to itself."""
-    for with_side_effects in (0, 1):
-        sdfg, states = make_program(f"merge_states_side_effects_{with_side_effects}")
+def test_merge_states_keeps_the_order_of_side_effects():
+    """
+    What a side effect sees or changes is not in the dataflow: it comes before or after everything that the other
+    state does. Two states become one only if the dataflow of the one state keeps that order.
+    """
+    # ``tmp = 2 * A`` with a side effect, then ``B = tmp + 1``: the second state reads what the side effect wrote
+    sdfg, states = make_program("merge_states_side_effects_ordered")
+    tasklet = next(node for node in states[0].nodes() if isinstance(node, nodes.Tasklet))
+    tasklet.side_effects = True
+    assert merge_states(states[0], states[1]) is True
+    check_result(sdfg)
+
+    # ``B = tmp + 1``, then ``C = 3 * A`` with a side effect: nothing orders the two in one state
+    for with_side_effects in (1, 2):
+        sdfg, states = make_program(f"merge_states_side_effects_unordered_{with_side_effects}")
         tasklet = next(node for node in states[with_side_effects].nodes() if isinstance(node, nodes.Tasklet))
         tasklet.side_effects = True
         before = serialize.dumps(sdfg.to_json())
-        refusal = merge_states(states[0], states[1])
-        assert "A side effect runs before or after everything in the other state" in str(refusal)
+        refusal = merge_states(states[1], states[2])
+        assert "A side effect of the" in str(refusal)
         assert serialize.dumps(sdfg.to_json()) == before
         # Without the side effect, the two states become one
         tasklet.side_effects = False
-        assert merge_states(states[0], states[1]) is True
+        assert merge_states(states[1], states[2]) is True
         check_result(sdfg)
 
 
@@ -790,7 +801,7 @@ if __name__ == "__main__":
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_the_head_of_a_cycle()
-    test_merge_states_refuses_side_effects()
+    test_merge_states_keeps_the_order_of_side_effects()
     test_merge_states_moves_nested_sdfgs()
     test_dissolve_region()
     test_dissolve_region_refuses()

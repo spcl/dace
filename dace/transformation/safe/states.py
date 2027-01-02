@@ -165,6 +165,21 @@ def views_by_name(state: SDFGState) -> dict[str, set[tuple[str, str, bool]]] | R
     return result
 
 
+def does_work(state: SDFGState, node: nodes.Node) -> bool:
+    """
+    Tells whether something happens at a node when its state runs. Code runs at code nodes and scopes, and a copy
+    between two containers is made at the access node that it writes. An access node that is read, or that code
+    writes, stands for data: the write is over when the code is.
+
+    :param state: The state.
+    :param node: The node.
+    :return: False for an access node that no other access node is copied to, True for every other node.
+    """
+    if not isinstance(node, nodes.AccessNode):
+        return True
+    return any(isinstance(edge.src, nodes.AccessNode) for edge in state.in_edges(node))
+
+
 def has_side_effects(state: SDFGState) -> bool:
     """
     Tells whether running a state may do more than write its containers.
@@ -732,11 +747,16 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
     if move.refusal is not None:
         return move.refusal
     # What a side effect sees or changes is not in the dataflow: it may be anything that the other state did, so it
-    # has an order with all of it, which one state would not keep
-    if uses.side_effects or (move.side_effects and first.number_of_nodes() > 0):
-        return Refusal(
-            "A side effect runs before or after everything in the other state, and one state would not keep that"
-        )
+    # has an order with all of it. The nodes of the earlier state are noted here, and the order is checked after
+    # the move.
+    effects_before: list[nodes.Node] = []
+    working_before: list[nodes.Node] = []
+    if uses.side_effects or move.side_effects:
+        for node in first.nodes():
+            if isinstance(node, nodes.CodeNode) and node.has_side_effects(first.sdfg):
+                effects_before.append(node)
+            if does_work(first, node):
+                working_before.append(node)
     for name in sorted(move.views):
         if uses.views.setdefault(name, move.views[name]) != move.views[name] or len(move.views[name]) != 1:
             return Refusal("A view of one name stands for different data in the two states", name)
@@ -778,12 +798,14 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
         for use in own:
             ordered.extend((name, before, use) for before in earlier if conflict(before, use))
         for node in read_nodes:
-            written_to = written_before(node)
-            if node not in attach and written_to:
-                # The node after all access nodes of the name orders the computation after every use of the
-                # container; without one, the node after the writes that the read has to see
+            written = list(dict.fromkeys(b.end for b in earlier if b.write and b.end.data == node.data))
+            if node not in attach and written:
+                # A read of a container that the earlier state writes reads from the node after all access nodes
+                # of that name, also if it touches none of the elements that were written: the state then has one
+                # chain of access nodes for the container. Without such a node, it reads from the node after the
+                # writes that it has to see.
                 same_name = [other for other in prior_nodes if other.data == node.data]
-                last = last_access_node(first, same_name) or last_access_node(first, written_to)
+                last = last_access_node(first, same_name) or last_access_node(first, written_before(node))
                 if last is not None and container_names(state, node, uses.targets) == [name]:
                     attach[node] = last
     # Move the nodes. An access node that the rest of the state still uses stays, and the computation gets another.
@@ -814,6 +836,25 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
         if state.degree(node) == 0:
             state.remove_node(node)
     uses.add(move.nodes + added)
+
+    # A side effect of the earlier state comes before everything that the computation does, and a side effect of the
+    # computation after everything that the earlier state does (:func:`does_work`).
+    working_moved = [node for node in move.nodes + added if does_work(first, node)]
+    for effect in effects_before:
+        later = networkx.descendants(first.nx, effect)
+        unordered = [node for node in working_moved if node not in later]
+        if unordered:
+            return Refusal(
+                "A side effect of the prior state is not ordered before the computation", effect, unordered[0]
+            )
+    for effect in move.nodes:
+        if isinstance(effect, nodes.CodeNode) and effect.has_side_effects(first.sdfg):
+            earlier_nodes = networkx.ancestors(first.nx, effect)
+            unordered = [node for node in working_before if node not in earlier_nodes]
+            if unordered:
+                return Refusal(
+                    "A side effect of the computation is not ordered after the prior state", unordered[0], effect
+                )
 
     # Every earlier use must lead to the use of the computation that it conflicts with
     reaching: dict[nodes.Node, set[nodes.Node]] = {}
