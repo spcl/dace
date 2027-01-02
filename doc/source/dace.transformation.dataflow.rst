@@ -140,14 +140,6 @@ dace.transformation.dataflow.redundant\_array module
    :undoc-members:
    :show-inheritance:
 
-dace.transformation.dataflow.redundant\_array\_copying module
--------------------------------------------------------------
-
-.. automodule:: dace.transformation.dataflow.redundant_array_copying
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 dace.transformation.dataflow.streaming\_memory module
 -----------------------------------------------------
 

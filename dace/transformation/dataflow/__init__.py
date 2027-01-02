@@ -46,12 +46,6 @@ from .redundant_array import (
     RemoveSliceView,
     RemoveIntermediateWrite,
 )
-from .redundant_array_copying import (
-    RedundantArrayCopyingIn,
-    RedundantArrayCopying,
-    RedundantArrayCopying2,
-    RedundantArrayCopying3,
-)
 from .merge_arrays import InMergeArrays, OutMergeArrays, MergeSourceSinkArrays
 from .prune_connectors import PruneConnectors, PruneSymbols
 from .wcr_conversion import AugAssignToWCR, WCRToAugAssign
