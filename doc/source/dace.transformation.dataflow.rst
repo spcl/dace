@@ -28,14 +28,6 @@ dace.transformation.dataflow.gpu\_transform module
    :undoc-members:
    :show-inheritance:
 
-dace.transformation.dataflow.gpu\_transform\_local\_storage module
-------------------------------------------------------------------
-
-.. automodule:: dace.transformation.dataflow.gpu_transform_local_storage
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 dace.transformation.dataflow.local\_storage module
 --------------------------------------------------
 
