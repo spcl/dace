@@ -38,6 +38,7 @@ from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import composition
+from dace.transformation.safe import expansion as expansion_contract
 
 PassT = TypeVar("PassT", bound=ppl.Pass)
 
@@ -897,6 +898,7 @@ class ExpandTransformation(PatternTransformation):
 
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
+        contract = expansion_contract.begin(sdfg, state, node)
         expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
         if isinstance(expansion, SDFG):
             # Connector names only: a type inferred for the library node (a scalar for a one-element
@@ -942,6 +944,7 @@ class ExpandTransformation(PatternTransformation):
             infer_types.set_default_schedule_and_storage_types(expansion.sdfg, [node.schedule], True)
 
         type(self).postprocessing(sdfg, state, expansion)
+        expansion_contract.finish(type(self).__name__, contract)
 
     def to_json(self, parent=None) -> dict[str, Any]:
         props = serialize.all_properties_to_json(self)
