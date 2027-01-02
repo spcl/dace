@@ -275,6 +275,15 @@ def test_work_depth(test_name):
 
     analyze_sdfg(sdfg, w_d_map, get_tasklet_work_depth, [], False)
     res = w_d_map[get_uuid(sdfg)]
+    # The symbol for the number of executions of an unbounded loop is named after the position of the loop among
+    # the blocks of its SDFG, which is not what is tested here
+    executions = {
+        symbol: dace.symbol("num_execs_0_0", nonnegative=True)
+        for part in res
+        for symbol in sp.sympify(part).free_symbols
+        if str(symbol).startswith("num_execs_")
+    }
+    res = tuple(sp.sympify(part).subs(executions) for part in res)
     correct = (pystr_to_symbolic(correct[0]), pystr_to_symbolic(correct[1]))
     assert_symbolically_equal(res[0], correct[0])
     assert_symbolically_equal(res[1], correct[1])

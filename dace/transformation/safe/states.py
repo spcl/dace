@@ -780,7 +780,10 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
         for node in read_nodes:
             written_to = written_before(node)
             if node not in attach and written_to:
-                last = last_access_node(first, written_to)
+                # The node after all access nodes of the name orders the computation after every use of the
+                # container; without one, the node after the writes that the read has to see
+                same_name = [other for other in prior_nodes if other.data == node.data]
+                last = last_access_node(first, same_name) or last_access_node(first, written_to)
                 if last is not None and container_names(state, node, uses.targets) == [name]:
                     attach[node] = last
     # Move the nodes. An access node that the rest of the state still uses stays, and the computation gets another.
