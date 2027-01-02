@@ -611,19 +611,20 @@ def test_merge_states_refuses_other_control_flow():
     assert "not the only state after the first" in str(merge_states(states[0], states[1]))
 
 
-def test_merge_states_refuses_side_effects_in_both_states():
-    sdfg, states = make_program("merge_states_side_effects")
-    for state in states[:2]:
-        tasklet = next(node for node in state.nodes() if isinstance(node, nodes.Tasklet))
+def test_merge_states_refuses_side_effects():
+    """What a side effect sees or changes is not in the dataflow, so it keeps its state to itself."""
+    for with_side_effects in (0, 1):
+        sdfg, states = make_program(f"merge_states_side_effects_{with_side_effects}")
+        tasklet = next(node for node in states[with_side_effects].nodes() if isinstance(node, nodes.Tasklet))
         tasklet.side_effects = True
-    before = serialize.dumps(sdfg.to_json())
-    refusal = merge_states(states[0], states[1])
-    assert "side effects" in str(refusal)
-    assert serialize.dumps(sdfg.to_json()) == before
-    # One state with side effects has nothing to be ordered against
-    next(node for node in states[1].nodes() if isinstance(node, nodes.Tasklet)).side_effects = False
-    assert merge_states(states[0], states[1]) is True
-    check_result(sdfg)
+        before = serialize.dumps(sdfg.to_json())
+        refusal = merge_states(states[0], states[1])
+        assert "A side effect runs before or after everything in the other state" in str(refusal)
+        assert serialize.dumps(sdfg.to_json()) == before
+        # Without the side effect, the two states become one
+        tasklet.side_effects = False
+        assert merge_states(states[0], states[1]) is True
+        check_result(sdfg)
 
 
 def test_merge_states_moves_nested_sdfgs():
@@ -774,7 +775,7 @@ if __name__ == "__main__":
     test_split_the_first_state()
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
-    test_merge_states_refuses_side_effects_in_both_states()
+    test_merge_states_refuses_side_effects()
     test_merge_states_moves_nested_sdfgs()
     test_dissolve_region()
     test_dissolve_region_refuses()

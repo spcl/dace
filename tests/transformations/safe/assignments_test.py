@@ -212,6 +212,17 @@ def test_move_assignment_before_state_refuses():
     before = serialize.dumps(sdfg.to_json())
     assert "The state reads the symbol" in str(move_assignment_before_state(edge, "k"))
 
+    # The edge before the state reads the symbol: its assignments are made one after the other, in no stated order
+    sdfg, (start, second, third, last) = make_alias_program("move_assignment_to_an_edge_that_reads_it")
+    sdfg.edges_between(second, third)[0].data.assignments["seen"] = "k"
+    edge = sdfg.edges_between(third, last)[0]
+    before = serialize.dumps(sdfg.to_json())
+    assert "An assignment on the edge before the state reads the symbol" in str(move_assignment_before_state(edge, "k"))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg, (start, second, third, last) = make_alias_program("move_assignment_off_a_conditional_edge", "k")
+    edge = sdfg.edges_between(third, last)[0]
+    before = serialize.dumps(sdfg.to_json())
     # An edge that is not always taken
     edge.data.assignments["taken"] = "1"
     end = add_state(sdfg, "end")

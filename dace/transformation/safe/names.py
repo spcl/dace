@@ -474,6 +474,10 @@ def move_assignment_before_state(edge: graph.Edge, name: str) -> bool | Refusal:
     for target, expression in assignments.items():
         if target != name and name in occurrences.names_in_code(properties.CodeBlock(expression)):
             return Refusal("Another assignment on the edge reads the symbol", name, target)
+    # The assignments of one edge are made one after the other, in no stated order
+    for target, expression in before.data.assignments.items():
+        if name in occurrences.names_in_code(properties.CodeBlock(expression)):
+            return Refusal("An assignment on the edge before the state reads the symbol", name, target)
     for occurrence in occurrences.occurrences_in_state(state):
         if occurrence.name == name and not occurrence.defines:
             return Refusal("The state reads the symbol", name, occurrence)

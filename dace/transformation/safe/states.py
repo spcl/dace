@@ -578,8 +578,8 @@ def independence_refusal(uses: StateUses, move: Move) -> Refusal | None:
         return uses.refusal
     if move.refusal is not None:
         return move.refusal
-    if uses.side_effects and move.side_effects:
-        return Refusal("The computation and the state have side effects, which have an order", state)
+    if uses.side_effects or (move.side_effects and state.number_of_nodes() > 0):
+        return Refusal("A side effect runs before or after everything in the other state, and would not", state)
     for name in sorted(move.views):
         if name in uses.views and uses.views[name] != move.views[name]:
             return Refusal("A view of one name stands for different data in the two states", name)
@@ -614,8 +614,12 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
         return uses.refusal
     if move.refusal is not None:
         return move.refusal
-    if uses.side_effects and move.side_effects:
-        return Refusal("The computation and the prior state have side effects, which one state would not keep in order")
+    # What a side effect sees or changes is not in the dataflow: it may be anything that the other state did, so it
+    # has an order with all of it, which one state would not keep
+    if uses.side_effects or (move.side_effects and first.number_of_nodes() > 0):
+        return Refusal(
+            "A side effect runs before or after everything in the other state, and one state would not keep that"
+        )
     for name in sorted(move.views):
         if uses.views.setdefault(name, move.views[name]) != move.views[name] or len(move.views[name]) != 1:
             return Refusal("A view of one name stands for different data in the two states", name)
