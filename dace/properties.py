@@ -17,7 +17,7 @@ from packaging.version import parse as parse_version
 import dace
 import dace.serialize
 import dace.subsets as sbs
-from dace import symbolic
+from dace import journal, symbolic
 from dace.dtypes import DebugInfo, typeclass
 from dace.frontend.python.astutils import TaskletFreeSymbolVisitor, unparse
 from dace.symbolic import pystr_to_symbolic
@@ -229,6 +229,9 @@ class Property(Generic[T]):
         return getattr(obj, name)
 
     def __set__(self, obj, val: T):
+        # A property of another object reports when its setter assigns to that object
+        if journal.open_journals and not self._indirected:
+            journal.touch(obj)
         # If custom setter is specified, use it
         if self.setter:
             return self.setter(obj, val)
@@ -1121,6 +1124,8 @@ class CodeBlock:
 
     @as_string.setter
     def as_string(self, code):
+        if journal.open_journals:
+            journal.touch(self)
         if self.language == dace.dtypes.Language.Python:
             self.code = ast.parse(code).body
         else:

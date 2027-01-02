@@ -20,6 +20,7 @@ All transformations extend the ``TransformationBase`` class. There are three bui
 
 import abc
 import copy
+import functools
 import inspect
 import pydoc
 import warnings
@@ -36,6 +37,8 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.refusal import Refusal
+from dace.transformation.safe import composition
+from dace.transformation.safe import expansion as expansion_contract
 
 PassT = TypeVar("PassT", bound=ppl.Pass)
 
@@ -252,6 +255,8 @@ class PatternTransformation(TransformationBase):
         tsdfg = tcfg.sdfg if not isinstance(tcfg, SDFG) else tcfg
         tgraph = tcfg.node(self.state_id) if self.state_id >= 0 else tcfg
         retval = self.apply(tgraph, tsdfg)
+        if isinstance(retval, Refusal):
+            raise composition.RefusedError(retval)
         if annotate and not self.annotates_memlets():
             propagation.propagate_memlets_sdfg(tsdfg)
         return retval
@@ -651,6 +656,150 @@ class MultiStateTransformation(PatternTransformation, abc.ABC):
 T = TypeVar("T")
 
 
+class TransactionalTransformation:
+    """
+    A pattern transformation that is written as one method, ``apply``.
+
+    ``apply`` checks its conditions as it goes: where it cannot proceed, it returns a
+    :class:`~dace.transformation.refusal.Refusal` that says why. It runs in a transaction, so whatever it had changed
+    by then is undone, and so is everything if it raises an exception. There is no second method that has to
+    repeat the conditions:
+
+    * ``can_be_applied`` applies the transformation and undoes it. Where a transformation is applied as soon as it
+      matches (``apply_transformations``, ``apply_transformations_repeated``,
+      ``apply_transformations_once_everywhere``), there is no such second run: ``apply`` runs once, and a refusal
+      means that the match is not one.
+    * A condition that is a matter of choice rather than of correctness is a condition of ``apply`` like any other.
+      ``self.permissive`` tells whether the caller waives such conditions.
+    * ``apply_or_refuse`` is ``apply`` as it was written: it returns the refusal. Use it to compose
+      transformations.
+    * ``apply``, as others call it, raises :class:`~dace.transformation.safe.composition.RefusedError` instead of
+      returning a refusal, so that no caller mistakes one for a result.
+
+    To be undone, a change must be reported to the journal. The methods of SDFGs, states, control flow regions,
+    nodes and properties do so themselves; a value that is changed in place needs :func:`dace.journal.touch` first.
+    The safe changes of :mod:`dace.transformation.safe` are reported, and cannot change what a program computes:
+    write ``apply`` from them wherever one exists. A class whose ``apply`` uses nothing else, apart from setting
+    attributes that are not part of what a program computes (labels, schedules, diagnostics), sets ``certified = True``; this is checked every time the transformation is applied, and
+    :func:`~dace.transformation.safe.composition.checking_direct_changes` shows what stands in the way.
+    ``apply`` must not keep results on the transformation object, which a transaction does not undo.
+
+    Use :class:`TransactionalSingleStateTransformation` or :class:`TransactionalMultiStateTransformation`. For
+    example:
+
+    .. code-block:: python
+
+        class SwapMaps(TransactionalSingleStateTransformation):
+            certified = True
+
+            outer_map_entry = PatternNode(nodes.MapEntry)
+            inner_map_entry = PatternNode(nodes.MapEntry)
+
+            @classmethod
+            def expressions(cls):
+                return [node_path_graph(cls.outer_map_entry, cls.inner_map_entry)]
+
+            def apply(self, graph, sdfg):
+                return safe.maps.interchange_maps(graph, self.outer_map_entry, self.inner_map_entry)
+    """
+
+    #: True if the caller waives the conditions of ``apply`` that are a matter of choice. Set before ``apply`` runs.
+    permissive = False
+
+    #: True if matching has applied the transformation already (see :meth:`apply_while_matching`).
+    applied_while_matching = False
+
+    #: The result of ``apply``, if matching has applied the transformation.
+    result_of_matching: Any = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        own_apply = cls.__dict__.get("apply")
+        if own_apply is None:
+            return
+        apply_or_refuse = composition.transactional_method(own_apply)
+
+        @functools.wraps(own_apply)
+        def apply(self: "TransactionalTransformation", graph: ControlFlowRegion | SDFGState, sdfg: SDFG) -> Any | None:
+            result = apply_or_refuse(self, graph, sdfg)
+            if isinstance(result, Refusal):
+                raise composition.RefusedError(result)
+            return result
+
+        cls.apply_or_refuse = apply_or_refuse
+        cls.apply = apply
+
+    def apply_or_refuse(self, graph: ControlFlowRegion | SDFGState, sdfg: SDFG) -> Any | Refusal:
+        """
+        Applies the transformation, or leaves the program as it was and returns the reason for which the
+        transformation does not apply. This is the ``apply`` method as the class defines it, in a transaction.
+
+        :param graph: The graph object of the match: a state or a control flow region.
+        :param sdfg: The SDFG that contains the graph.
+        :return: The result of the transformation, or a refusal.
+        """
+        raise NotImplementedError("A transactional transformation must define the method `apply`")
+
+    def can_be_applied(
+        self, graph: ControlFlowRegion | SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False
+    ) -> bool | Refusal:
+        """
+        Tells whether the transformation applies to the match, by applying it and undoing it.
+
+        :param graph: The graph object of the match: a state or a control flow region.
+        :param expr_index: The index of the pattern expression that matched.
+        :param sdfg: The SDFG that contains the graph.
+        :param permissive: Whether ``apply`` shall waive its conditions that are a matter of choice.
+        :return: True, or the refusal of ``apply``.
+        """
+        self.permissive = permissive
+        return composition.can_be_applied(self.apply_or_refuse, graph, sdfg)
+
+    def apply_while_matching(
+        self, graph: ControlFlowRegion | SDFGState, sdfg: SDFG, permissive: bool, pipeline_results: dict[str, Any]
+    ) -> bool | None:
+        """
+        Applies the transformation to its match right away, for callers that apply every match that they find.
+        This saves applying the transformation, undoing it and applying it again.
+
+        :param graph: The graph object of the match: a state or a control flow region.
+        :param sdfg: The SDFG that contains the graph.
+        :param permissive: Whether ``apply`` shall waive its conditions that are a matter of choice.
+        :param pipeline_results: The results of the passes that ran before, for ``apply``.
+        :return: True if the transformation was applied: ``applied_while_matching`` is set, and the result is in
+                 ``result_of_matching``. False if ``apply`` refused. None if the class defines ``can_be_applied``
+                 itself, so that the answer does not follow from ``apply`` alone; nothing was done then.
+        """
+        if type(self).can_be_applied is not TransactionalTransformation.can_be_applied:
+            return None
+        self._pipeline_results = pipeline_results
+        self.permissive = permissive
+        result = self.apply_or_refuse(graph, sdfg)
+        if isinstance(result, Refusal):
+            return False
+        self.applied_while_matching = True
+        self.result_of_matching = result
+        return True
+
+
+class TransactionalSingleStateTransformation(TransactionalTransformation, SingleStateTransformation, abc.ABC):
+    """
+    Base class for transactional pattern-matching transformations that find matches within a single SDFG state.
+    A transformation defines its ``PatternNode`` fields, ``expressions`` and ``apply``.
+
+    :see: TransactionalTransformation
+    """
+
+
+class TransactionalMultiStateTransformation(TransactionalTransformation, MultiStateTransformation, abc.ABC):
+    """
+    Base class for transactional pattern-matching transformations that find matches within a control flow region.
+    A transformation defines its ``PatternNode`` fields, ``expressions`` and ``apply``.
+
+    :see: TransactionalTransformation
+    """
+
+
 class PatternNode(Generic[T]):
     """
     Static field wrapper of a node or an SDFG state that designates it as part
@@ -749,6 +898,7 @@ class ExpandTransformation(PatternTransformation):
 
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
+        contract = expansion_contract.begin(sdfg, state, node)
         expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
         if isinstance(expansion, SDFG):
             # Connector names only: a type inferred for the library node (a scalar for a one-element
@@ -794,6 +944,7 @@ class ExpandTransformation(PatternTransformation):
             infer_types.set_default_schedule_and_storage_types(expansion.sdfg, [node.schedule], True)
 
         type(self).postprocessing(sdfg, state, expansion)
+        expansion_contract.finish(type(self).__name__, contract)
 
     def to_json(self, parent=None) -> dict[str, Any]:
         props = serialize.all_properties_to_json(self)

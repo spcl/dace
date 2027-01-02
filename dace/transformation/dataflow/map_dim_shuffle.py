@@ -7,15 +7,20 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
 from dace.transformation.refusal import Refusal
+from dace.transformation.safe import maps as safe_maps
 
 
 @make_properties
-class MapDimShuffle(transformation.SingleStateTransformation):
+class MapDimShuffle(transformation.TransactionalSingleStateTransformation):
     """Implements the map-dim shuffle transformation.
 
     MapDimShuffle takes a map and a list of params.
     It reorders the dimensions in the map such that it matches the list.
+
+    The change itself is :func:`~dace.transformation.safe.maps.permute_map_dimensions`.
     """
+
+    certified = True
 
     map_entry = transformation.PatternNode(nodes.MapEntry)
 
@@ -28,24 +33,9 @@ class MapDimShuffle(transformation.SingleStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.map_entry)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def apply(self, graph: SDFGState, sdfg: SDFG):
         map_entry: nodes.MapEntry = self.map_entry
         if self.parameters is None:
             return Refusal("No new order of the map parameters was given", map_entry)
-        if len(self.parameters) != len(map_entry.map.params):
-            return Refusal(
-                "The given order does not have as many parameters as the map", self.parameters, map_entry.map.params
-            )
-        if set(self.parameters) != set(map_entry.map.params):
-            return Refusal(
-                "The given order does not consist of the parameters of the map", self.parameters, map_entry.map.params
-            )
-        return True
-
-    def apply(self, graph: SDFGState, sdfg: SDFG):
-        map_entry: nodes.MapEntry = self.map_entry
-        new_map_order: list[int] = [map_entry.map.params.index(param) for param in self.parameters]
-
-        map_entry.range.ranges = [map_entry.range.ranges[new_pos] for new_pos in new_map_order]
-        map_entry.range.tile_sizes = [map_entry.range.tile_sizes[new_pos] for new_pos in new_map_order]
-        map_entry.map.params = [map_entry.map.params[new_pos] for new_pos in new_map_order]
+        permuted = safe_maps.permute_map_dimensions(graph, map_entry, list(self.parameters))
+        return permuted if isinstance(permuted, Refusal) else None

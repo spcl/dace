@@ -23,6 +23,7 @@ from .tiling import MapTiling
 from .tiling_with_overlap import MapTilingWithOverlap
 from .buffer_tiling import BufferTiling
 from .vectorization import Vectorization
+from .copy_elimination import CopyElimination
 from .copy_to_map import CopyToMap
 from .gpu_grid_stride_tiling import GPUGridStridedTiling
 
@@ -45,12 +46,6 @@ from .redundant_array import (
     RemoveSliceView,
     RemoveIntermediateWrite,
 )
-from .redundant_array_copying import (
-    RedundantArrayCopyingIn,
-    RedundantArrayCopying,
-    RedundantArrayCopying2,
-    RedundantArrayCopying3,
-)
 from .merge_arrays import InMergeArrays, OutMergeArrays, MergeSourceSinkArrays
 from .prune_connectors import PruneConnectors, PruneSymbols
 from .wcr_conversion import AugAssignToWCR, WCRToAugAssign
@@ -60,7 +55,6 @@ from .trivial_tasklet_elimination import TrivialTaskletElimination
 # Device-related
 from .copy_to_device import CopyToDevice
 from .gpu_transform import GPUTransformMap
-from .gpu_transform_local_storage import GPUTransformLocalStorage
 from .mpi import MPITransformMap
 from .warp_tiling import WarpTiling
 

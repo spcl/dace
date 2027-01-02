@@ -187,6 +187,61 @@ def common_parent_scope(sdict: ScopeDictType, scope_a: nd.Node, scope_b: nd.Node
     return common
 
 
+def enclosing_schedules(state: "dace.sdfg.SDFGState", node: nd.Node | None) -> list[dtypes.ScheduleType]:
+    """
+    Lists the schedules of all the scopes that a node is inside of: the scopes of its state, the scopes around the
+    nested SDFG node that holds its SDFG, and so on up to the top-level SDFG.
+
+    :param state: The state that contains the node.
+    :param node: The node, or None for the schedules of the scopes around the state itself.
+    :return: The schedules, outermost first. The schedule of the node itself is not among them.
+    """
+    schedules: list[dtypes.ScheduleType] = []
+    while state is not None:
+        if node is not None:
+            sdict = state.scope_dict()
+            scope = sdict[node]
+            while scope is not None:
+                schedules.append(scope.schedule)
+                scope = sdict[scope]
+        node = state.sdfg.parent_nsdfg_node
+        state = state.sdfg.parent
+    schedules.reverse()
+    return schedules
+
+
+def schedule_nesting_error(
+    state: "dace.sdfg.SDFGState", node: nd.Node, above_state: list[dtypes.ScheduleType] | None = None
+) -> str | None:
+    """
+    Says why a scope or library node cannot have its schedule inside of the scopes that it is in
+    (:func:`dace.dtypes.can_nest_schedule`).
+
+    :param state: The state that contains the node.
+    :param node: A scope entry node or a library node.
+    :param above_state: The schedules of the scopes around the state, outermost first, if they are known
+                        (``enclosing_schedules(state, None)``); they are looked up otherwise.
+    :return: None if the schedule can be used there, else a message.
+    """
+    if node.schedule in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default):
+        return None
+    if above_state is None:
+        schedules = enclosing_schedules(state, node)
+    else:
+        schedules = []
+        sdict = state.scope_dict()
+        scope = sdict[node]
+        while scope is not None:
+            schedules.append(scope.schedule)
+            scope = sdict[scope]
+        schedules.reverse()
+        schedules = above_state + schedules
+    if dtypes.can_nest_schedule(schedules, node.schedule):
+        return None
+    around = ", ".join(str(schedule) for schedule in schedules) or "none"
+    return f"Schedule {node.schedule} cannot be used inside of the schedules around it ({around})"
+
+
 def get_node_schedule(sdfg: "dace.sdfg.SDFG", state: "dace.sdfg.SDFGState", node: nd.Node) -> dtypes.ScheduleType:
     """
     Returns the current schedule of the scope in which the given node resides, including scopes in parent SDFGs.

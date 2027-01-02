@@ -9,9 +9,8 @@ from dace import data as dace_data
 from dace import nodes
 from dace.libraries.linalg import Transpose
 from dace.transformation.dataflow import (
+    CopyElimination,
     RedundantArray,
-    RedundantArrayCopying,
-    RedundantArrayCopyingIn,
     RedundantSecondArray,
 )
 
@@ -157,7 +156,7 @@ def test_out():
     state.add_edge(trans, "_out", D, None, sdfg.make_array_memlet("D"))
 
     sdfg.simplify()
-    sdfg.apply_transformations_repeated(RedundantArrayCopying)
+    sdfg.apply_transformations_repeated(CopyElimination)
     assert len(state.nodes()) == 3
     assert B not in state.nodes()
     sdfg.validate()
@@ -307,7 +306,7 @@ def test_in():
     state.add_edge(C, None, D, None, sdfg.make_array_memlet("C"))
 
     sdfg.simplify()
-    sdfg.apply_transformations_repeated(RedundantArrayCopyingIn)
+    sdfg.apply_transformations_repeated(CopyElimination)
     assert len(state.nodes()) == 3
     assert C not in state.nodes()
     sdfg.validate()

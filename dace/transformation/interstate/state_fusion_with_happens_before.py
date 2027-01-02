@@ -11,7 +11,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGEdgeError, validate_state
 from dace.transformation import transformation
-from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.refusal import Refusal
 
 
@@ -132,10 +131,102 @@ class StateFusionExtended(transformation.MultiStateTransformation):
 
         return result
 
-    # The overlap and ordering checks are StateFusion's
-    memlets_intersect = staticmethod(StateFusion.memlets_intersect)
-    has_path = StateFusion.has_path
-    _check_all_paths = StateFusion._check_all_paths
+    @staticmethod
+    def memlets_intersect(
+        graph_a: SDFGState,
+        group_a: list[nodes.AccessNode],
+        inputs_a: bool,
+        graph_b: SDFGState,
+        group_b: list[nodes.AccessNode],
+        inputs_b: bool,
+    ) -> bool:
+        """
+        Performs an all-pairs check for subset intersection on two
+        groups of nodes. If group intersects or result is indeterminate,
+        returns True as a precaution.
+
+        :param graph_a: The graph in which the first set of nodes reside.
+        :param group_a: The first set of nodes to check.
+        :param inputs_a: If True, checks inputs of the first group.
+        :param graph_b: The graph in which the second set of nodes reside.
+        :param group_b: The second set of nodes to check.
+        :param inputs_b: If True, checks inputs of the second group.
+        :return: True if subsets intersect or result is indeterminate.
+        """
+
+        def endpoint_subset(e, graph, source: bool):
+            # A copy without ``other_subset`` accesses the same shape at index zero, not the other container's indices
+            subset = e.data.get_src_subset(e, graph) if source else e.data.get_dst_subset(e, graph)
+            if subset is None and e.data.subset is not None:
+                subset = subsets.Range([(0, size - 1, 1) for size in e.data.subset.size()])
+            return subset
+
+        src_subset = lambda e, graph: endpoint_subset(e, graph, True)
+        dst_subset = lambda e, graph: endpoint_subset(e, graph, False)
+        if inputs_a:
+            edges_a = [e for n in group_a for e in graph_a.out_edges(n)]
+            subset_a = src_subset
+        else:
+            edges_a = [e for n in group_a for e in graph_a.in_edges(n)]
+            subset_a = dst_subset
+        if inputs_b:
+            edges_b = [e for n in group_b for e in graph_b.out_edges(n)]
+            subset_b = src_subset
+        else:
+            edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
+            subset_b = dst_subset
+
+        # Simple all-pairs check
+        for ea in edges_a:
+            for eb in edges_b:
+                sa, sb = subset_a(ea, graph_a), subset_b(eb, graph_b)
+                # ``intersects`` does not decide a SubsetUnion: indeterminate
+                if isinstance(sa, subsets.SubsetUnion) or isinstance(sb, subsets.SubsetUnion):
+                    return True
+                result = subsets.intersects(sa, sb)
+                if result is True or result is None:
+                    return True
+        return False
+
+    def has_path(
+        self,
+        first_state: SDFGState,
+        second_state: SDFGState,
+        match_nodes: dict[nodes.AccessNode, nodes.AccessNode],
+        node_a: nodes.Node,
+        node_b: nodes.Node,
+    ) -> bool:
+        """Check for paths between the two states if they are fused."""
+        for match_a, match_b in match_nodes.items():
+            if nx.has_path(first_state._nx, node_a, match_a) and nx.has_path(second_state._nx, match_b, node_b):
+                return True
+        return False
+
+    def _check_all_paths(
+        self,
+        first_state: SDFGState,
+        second_state: SDFGState,
+        match_nodes: dict[nodes.AccessNode, nodes.AccessNode],
+        nodes_first: list[nodes.AccessNode],
+        nodes_second: list[nodes.AccessNode],
+        first_read: bool,
+        second_read: bool,
+    ) -> bool:
+        # Every first-state node needs its own path to every second-state node
+        unordered = [
+            node_a
+            for node_a in nodes_first
+            if not all(
+                self.has_path(first_state, second_state, match_nodes, sa, node_b)
+                for node_b in nodes_second
+                for sa in first_state.successors(node_a)
+            )
+        ]
+        if unordered and StateFusionExtended.memlets_intersect(
+            first_state, unordered, first_read, second_state, nodes_second, second_read
+        ):
+            return False
+        return True
 
     def _check_paths(self, first_state, second_state, match_nodes, nodes_first, nodes_second, first_read, second_read):
         # Ordered when one match node is reached from every first-state node and its second-state partner

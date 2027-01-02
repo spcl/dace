@@ -17,7 +17,7 @@ import sympy as sp
 
 import dace
 import dace.serialize
-from dace import dtypes
+from dace import dtypes, journal
 from dace import subsets as sbs
 from dace.config import Config
 from dace.frontend.python.astutils import rname
@@ -197,6 +197,8 @@ class Node:
         :param force: Add connector even if input or output connector of that name already exists.
         :return: True if the operation is successful, otherwise False.
         """
+        if journal.open_journals:
+            journal.touch(self.in_connectors, self.out_connectors)
 
         if not force and (connector_name in self.in_connectors or connector_name in self.out_connectors):
             return False
@@ -220,6 +222,8 @@ class Node:
         :param force: Add connector even if input or output connector of that name already exists.
         :return: True if the operation is successful, otherwise False.
         """
+        if journal.open_journals:
+            journal.touch(self.in_connectors, self.out_connectors)
 
         if not force and (connector_name in self.in_connectors or connector_name in self.out_connectors):
             return False
@@ -271,6 +275,8 @@ class Node:
         :param connector_name: The name of the connector to remove.
         :return: True if the operation was successful.
         """
+        if journal.open_journals:
+            journal.touch(self.in_connectors, self.out_connectors)
         if not connector_name:
             warnings.warn(
                 f"Tried to remove `{connector_name}` from the in-connectors of node {str(self)}", stacklevel=1
@@ -291,6 +297,8 @@ class Node:
         :param connector_name: The name of the connector to remove.
         :return: True if the operation was successful.
         """
+        if journal.open_journals:
+            journal.touch(self.in_connectors, self.out_connectors)
         if not connector_name:
             warnings.warn(
                 f"Tried to remove `{connector_name}` from the out-connectors of node {str(self)}", stacklevel=1

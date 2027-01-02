@@ -1052,10 +1052,52 @@ def unsqueeze_memlet(
     return result
 
 
+def transients_used_only_in_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> set[str]:
+    """
+    Names the transients that a scope has for itself: transients with an automatic lifetime that have an access
+    node in the scope, and that nothing else in the SDFG uses (no access node elsewhere, no edge between blocks, no
+    condition of a loop or a conditional block).
+
+    :param sdfg: The SDFG in which the scope resides.
+    :param state: The SDFG state in which the scope resides.
+    :param scope: The scope subgraph.
+    :return: The names of the transients.
+    """
+    scope_nodes = set(scope.nodes())
+    candidates: set[str] = set()
+    for node in scope_nodes:
+        if isinstance(node, nodes.AccessNode):
+            descriptor = node.desc(sdfg)
+            if descriptor.transient and descriptor.lifetime.is_automatic:
+                candidates.add(node.data)
+    if not candidates:
+        return candidates
+    for other_state in sdfg.states():
+        for node in other_state.data_nodes():
+            if node.data in candidates and (other_state is not state or node not in scope_nodes):
+                candidates.discard(node.data)
+    for edge in sdfg.all_interstate_edges():
+        candidates -= edge.data.free_symbols
+    for block in sdfg.all_control_flow_blocks():
+        code_blocks: list[CodeBlock | None] = []
+        if isinstance(block, LoopRegion):
+            code_blocks = [block.loop_condition, block.init_statement, block.update_statement]
+        elif isinstance(block, ConditionalBlock):
+            code_blocks = [condition for condition, _ in block.branches]
+        for code in code_blocks:
+            if code is not None:
+                candidates -= code.get_free_symbols()
+    return candidates
+
+
 def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> ScopeSubgraphView:
     """
     Replicates a scope subgraph view within a state, reconnecting all external
     edges to the same nodes.
+
+    A transient that only the scope uses (see :func:`transients_used_only_in_scope`) is another transient in the
+    replica. A transient that is also used elsewhere keeps its name: the replica uses the same data, as the scope
+    does.
 
     :param sdfg: The SDFG in which the subgraph scope resides.
     :param state: The SDFG state in which the subgraph scope resides.
@@ -1063,28 +1105,19 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     :return: A reconnected replica of the scope.
     """
     exit_node = state.exit_node(scope.entry)
+    own_transients = transients_used_only_in_scope(sdfg, state, scope)
 
     # Replicate internal graph
-    new_nodes = []
-    new_entry = None
-    new_exit = None
-    to_find_new_names: set[nodes.AccessNode] = set()
+    replicas: dict[nodes.Node, nodes.Node] = {}
     for node in scope.nodes():
-        node_copy = copy.deepcopy(node)
-        if node == scope.entry:
-            new_entry = node_copy
-        elif node == exit_node:
-            new_exit = node_copy
-
-        if isinstance(node, nodes.AccessNode) and node.desc(sdfg).lifetime.is_automatic and node.desc(sdfg).transient:
-            to_find_new_names.add(node_copy)
-        state.add_node(node_copy)
-        new_nodes.append(node_copy)
+        replicas[node] = copy.deepcopy(node)
+        state.add_node(replicas[node])
+    new_nodes = list(replicas.values())
+    new_entry = replicas[scope.entry]
+    new_exit = replicas[exit_node]
 
     for edge in scope.edges():
-        src = scope.nodes().index(edge.src)
-        dst = scope.nodes().index(edge.dst)
-        state.add_edge(new_nodes[src], edge.src_conn, new_nodes[dst], edge.dst_conn, copy.deepcopy(edge.data))
+        state.add_edge(replicas[edge.src], edge.src_conn, replicas[edge.dst], edge.dst_conn, copy.deepcopy(edge.data))
 
     # Reconnect external scope nodes
     for edge in state.in_edges(scope.entry):
@@ -1092,17 +1125,26 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     for edge in state.out_edges(exit_node):
         state.add_edge(new_exit, edge.src_conn, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
 
-    # Set the exit node's map to match the entry node
-    new_exit.map = new_entry.map
+    # Every replicated exit node stands for the map or consume scope of its replicated entry node
+    for node, replica in replicas.items():
+        if isinstance(node, nodes.MapEntry):
+            replicas[state.exit_node(node)].map = replica.map
+        elif isinstance(node, nodes.ConsumeEntry):
+            replicas[state.exit_node(node)].consume = replica.consume
 
-    # Replicate all temporary transients within scope
-    for node in to_find_new_names:
-        desc = node.desc(sdfg)
-        new_name = sdfg.add_datadesc(node.data, copy.deepcopy(desc), find_new_name=True)
-        node.data = new_name
-        for edge in state.all_edges(node):
-            for e in state.memlet_tree(edge):
-                e.data.data = new_name
+    # Replicate the transients that only the scope uses: one new transient for each of them
+    new_names: dict[str, str] = {}
+    for node, replica in replicas.items():
+        if not isinstance(node, nodes.AccessNode) or node.data not in own_transients:
+            continue
+        if node.data not in new_names:
+            new_names[node.data] = sdfg.add_datadesc(node.data, copy.deepcopy(node.desc(sdfg)), find_new_name=True)
+        old_name = node.data
+        replica.data = new_names[old_name]
+        for edge in state.all_edges(replica):
+            for tree_edge in state.memlet_tree(edge):
+                if tree_edge.data.data == old_name:
+                    tree_edge.data.data = new_names[old_name]
 
     return ScopeSubgraphView(state, new_nodes, new_entry)
 

@@ -7,11 +7,14 @@ from dace import data as dt
 from dace import sdfg, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
-from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import transformation
 from dace.transformation.refusal import Refusal
+from dace.transformation.safe import names as safe_names
+from dace.transformation.safe import occurrences
+from dace.transformation.safe.transaction import Transaction
 
 
 class EndStateElimination(transformation.MultiStateTransformation):
@@ -114,30 +117,32 @@ class StartStateElimination(transformation.MultiStateTransformation):
         graph.remove_node(state)
 
 
-def _assignments_to_consider(sdfg, edge, is_constant=False):
-    assignments_to_consider = {}
-    for var, assign in edge.data.assignments.items():
-        as_symbolic = symbolic.pystr_to_symbolic(assign)
-        if isinstance(as_symbolic, bool):
-            as_symbolic = symbolic.pystr_to_symbolic(as_symbolic)
-        if is_constant and as_symbolic.free_symbols:
-            continue
-        # Assignments cannot access a data container
-        if not symbolic.contains_sympy_functions(as_symbolic):  # via subscript
-            # Assignments cannot use scalar values
-            for sym in as_symbolic.free_symbols:
-                if str(sym) in sdfg.arrays:
-                    break
-            else:
-                assignments_to_consider[var] = assign
-    return assignments_to_consider
+def unused_symbol_name(sdfg: SDFG, name: str) -> str:
+    """
+    Finds a name for a new symbol that nothing in an SDFG uses.
+
+    :param sdfg: The SDFG.
+    :param name: The name to derive the new one from.
+    :return: The new name.
+    """
+    taken = {occurrence.name for occurrence in occurrences.occurrences(sdfg)}
+    index = 0
+    while f"{name}_{index}" in taken:
+        index += 1
+    return f"{name}_{index}"
 
 
-class StateAssignElimination(transformation.MultiStateTransformation):
+class StateAssignElimination(transformation.TransactionalMultiStateTransformation):
     """
-    State assign elimination removes all assignments into the final state
-    and subsumes the assigned value into its contents.
+    State assign elimination removes the assignments on the only edge into a state and subsumes the assigned values
+    into the contents of the state, for the symbols that nothing else reads.
+
+    The changes themselves are :func:`~dace.transformation.safe.names.substitute_definition` and
+    :func:`~dace.transformation.safe.names.remove_assignment`. An assignment that reads the symbol it assigns
+    (``k = k + 1``) first gets a symbol of its own (:func:`~dace.transformation.safe.names.assign_to_new_symbol`).
     """
+
+    certified = True
 
     end_state = transformation.PatternNode(SDFGState)
 
@@ -145,97 +150,68 @@ class StateAssignElimination(transformation.MultiStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.end_state)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def apply(self, graph: ControlFlowRegion, sdfg: SDFG) -> list[str] | Refusal:
+        """
+        Eliminates the assignments on the edge into the state that can be eliminated.
+
+        :param graph: The control flow region that contains the state.
+        :param sdfg: The SDFG that contains the region.
+        :return: The symbols whose assignments were eliminated, or the reason for which none was.
+        """
         state = self.end_state
-
-        out_edges = graph.out_edges(state)
         in_edges = graph.in_edges(state)
-
-        # We only match end states with one source and at least one assignment
         if len(in_edges) != 1:
             return Refusal("The state does not have exactly one incoming edge", state)
         edge = in_edges[0]
+        eliminated: list[str] = []
+        refusal: Refusal | None = None
+        for name in list(edge.data.assignments):
+            with Transaction() as transaction:
+                result = self.eliminate(sdfg, edge, name)
+                if isinstance(result, Refusal):
+                    refusal = refusal or result.described()
+                    transaction.rollback()
+                else:
+                    eliminated.append(name)
+        if not eliminated:
+            if refusal is None:
+                return Refusal("The edge into the state has no assignments", edge)
+            return Refusal("No assignment on the edge into the state can be eliminated", edge, cause=refusal)
+        return eliminated
 
-        assignments_to_consider = _assignments_to_consider(sdfg, edge)
+    @staticmethod
+    def eliminate(sdfg: SDFG, edge: gr.Edge, name: str) -> bool | Refusal:
+        """
+        Puts the value of one assignment into the state that the edge leads to, and removes the assignment.
 
-        # No assignments to eliminate
-        if len(assignments_to_consider) == 0:
-            return Refusal("The edge into the state has no assignments that are independent of data containers", edge)
-
-        # If this is an end state, there are no other edges to consider
-        if len(out_edges) == 0:
-            return True
-
-        # Otherwise, ensure the symbols are never set/used again in edges
-        akeys = set(assignments_to_consider.keys())
-        for e in sdfg.all_interstate_edges():
-            if e is edge:
-                continue
-            if e.data.free_symbols & akeys:
-                return Refusal("A symbol assigned on the edge into the state is used on another edge", edge, e)
-
-        # If used in any state that is not the current one, fail
-        for s in sdfg.states():
-            if s is state:
-                continue
-            if s.free_symbols & akeys:
-                return Refusal("A symbol assigned on the edge into the state is used in another state", edge, s)
-
-        return True
-
-    def apply(self, graph, sdfg):
-        state = self.end_state
-        edge = graph.in_edges(state)[0]
-        # Since inter-state assignments that use an assigned value leads to
-        # undefined behavior (e.g., {m: n, n: m}), we can replace each
-        # assignment separately.
-        keys_to_remove = set()
-        assignments_to_consider = _assignments_to_consider(sdfg, edge)
-        for varname, assignment in assignments_to_consider.items():
-            state.replace(varname, assignment)
-            keys_to_remove.add(varname)
-
-        repl_dict = {}
-
-        for varname in keys_to_remove:
-            # Remove assignments from edge
-            del edge.data.assignments[varname]
-
-            for e in sdfg.all_interstate_edges():
-                if varname in e.data.free_symbols:
-                    break
-            else:
-                # If removed assignment does not appear in any other edge,
-                # replace and remove symbol
-                if varname in sdfg.symbols:
-                    sdfg.remove_symbol(varname)
-                # if assignments_to_consider[varname] in sdfg.symbols:
-                if varname in sdfg.free_symbols:
-                    repl_dict[varname] = assignments_to_consider[varname]
-
-        def _str_repl(s, d):
-            for k, v in d.items():
-                s.replace(str(k), str(v))
-
-        if repl_dict:
-            symbolic.safe_replace(repl_dict, lambda m: _str_repl(sdfg, m))
+        :param sdfg: The SDFG.
+        :param edge: The only edge into the state.
+        :param name: The symbol that the edge assigns.
+        :return: True or the reason for which the assignment stays. The program may be changed in both cases.
+        """
+        if name in occurrences.names_in_code(CodeBlock(edge.data.assignments[name])):
+            new_name = unused_symbol_name(sdfg, name)
+            renamed = safe_names.assign_to_new_symbol(edge, name, new_name)
+            if isinstance(renamed, Refusal):
+                return renamed
+            name = new_name
+        substituted = safe_names.substitute_definition(edge, name)
+        if isinstance(substituted, Refusal):
+            return substituted
+        return safe_names.remove_assignment(edge, name)
 
 
-def _alias_assignments(sdfg: SDFG, edge: InterstateEdge):
-    return {
-        var: assign
-        for var, assign in edge.assignments.items()
-        if assign in sdfg.symbols or (assign in sdfg.arrays and isinstance(sdfg.arrays[assign], dt.Scalar))
-    }
-
-
-class SymbolAliasPromotion(transformation.MultiStateTransformation):
+class SymbolAliasPromotion(transformation.TransactionalMultiStateTransformation):
     """
     SymbolAliasPromotion moves inter-state assignments that create symbolic
     aliases to the previous inter-state edge according to the topological order.
     The purpose of this transformation is to iteratively move symbolic aliases
     together, so that true duplicates can be easily removed.
+
+    The change itself is :func:`~dace.transformation.safe.names.move_assignment_before_state`.
     """
+
+    certified = True
 
     first_state = transformation.PatternNode(SDFGState)
     second_state = transformation.PatternNode(SDFGState)
@@ -244,96 +220,35 @@ class SymbolAliasPromotion(transformation.MultiStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.first_state, cls.second_state)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        fstate = self.first_state
-        sstate = self.second_state
+    def apply(self, graph: ControlFlowRegion, sdfg: SDFG) -> list[str] | Refusal:
+        """
+        Moves the aliases that the edge between the two states assigns to the edge before the first state.
 
-        # For the topological order to be unambiguous:
-        # 1. First state must have unique input edge.
-        in_fedges = graph.in_edges(fstate)
-        if len(in_fedges) != 1:
-            return Refusal("The first state does not have exactly one incoming edge", fstate)
-        in_edge = in_fedges[0].data
-        # 2. There must be a unique edge from the first state to the second
-        # one and no edge from the second state to the first one.
-        edges = graph.edges_between(fstate, sstate)
+        :param graph: The control flow region that contains the states.
+        :param sdfg: The SDFG that contains the region.
+        :return: The symbols whose assignments were moved, or the reason for which none was.
+        """
+        edges = graph.edges_between(self.first_state, self.second_state)
         if len(edges) != 1:
-            return Refusal("The two states are not connected by exactly one edge", fstate, sstate)
-        if len(graph.edges_between(sstate, fstate)) > 1:
-            return Refusal("More than one edge leads from the second state back to the first state", sstate, fstate)
-
-        edge = edges[0].data
-        in_edge = in_fedges[0].data
-
-        to_consider = _alias_assignments(sdfg, edge)
-
-        to_not_consider = set()
-        for k, v in to_consider.items():
-            # Remove symbols that are taking part in the edge's condition
-            condsyms = [str(s) for s in edge.condition_sympy().free_symbols]
-            if k in condsyms:
-                to_not_consider.add(k)
-            # Remove symbols that are set in the in_edge
-            # with a different assignment
-            if k in in_edge.assignments and in_edge.assignments[k] != v:
-                to_not_consider.add(k)
-            # Remove symbols whose assignment (RHS) is a symbol
-            # and is set in the in_edge.
-            if v in sdfg.symbols and v in in_edge.assignments:
-                to_not_consider.add(k)
-            # Remove symbols whose assignment (RHS) is a scalar
-            # and is set in the first state.
-            if v in sdfg.arrays and isinstance(sdfg.arrays[v], dt.Scalar):
-                if any(isinstance(n, nodes.AccessNode) and n.data == v for n in fstate.nodes()):
-                    to_not_consider.add(k)
-
-        for k in to_not_consider:
-            del to_consider[k]
-
-        # No assignments to promote
-        if len(to_consider) == 0:
+            return Refusal("The two states are not connected by exactly one edge", self.first_state, self.second_state)
+        edge = edges[0]
+        moved: list[str] = []
+        refusal: Refusal | None = None
+        for name, value in list(edge.data.assignments.items()):
+            if value not in sdfg.symbols and not isinstance(sdfg.arrays.get(value), dt.Scalar):
+                continue
+            result = safe_names.move_assignment_before_state(edge, name)
+            if isinstance(result, Refusal):
+                refusal = refusal or result
+            else:
+                moved.append(name)
+        if not moved:
             return Refusal(
-                "The edge between the two states has no assignment of a symbol or scalar that can be propagated",
-                edges[0],
+                "The edge between the two states has no assignment of a symbol or scalar that can be moved",
+                edge,
+                cause=refusal,
             )
-
-        return True
-
-    def apply(self, graph: ControlFlowRegion, sdfg: SDFG):
-        fstate = self.first_state
-        sstate = self.second_state
-
-        edge = graph.edges_between(fstate, sstate)[0].data
-        in_edge = graph.in_edges(fstate)[0].data
-
-        to_consider = _alias_assignments(sdfg, edge)
-
-        to_not_consider = set()
-        for k, v in to_consider.items():
-            # Remove symbols that are taking part in the edge's condition
-            condsyms = [str(s) for s in edge.condition_sympy().free_symbols]
-            if k in condsyms:
-                to_not_consider.add(k)
-            # Remove symbols that are set in the in_edge
-            # with a different assignment
-            if k in in_edge.assignments and in_edge.assignments[k] != v:
-                to_not_consider.add(k)
-            # Remove symbols whose assignment (RHS) is a symbol
-            # and is set in the in_edge.
-            if v in sdfg.symbols and v in in_edge.assignments:
-                to_not_consider.add(k)
-            # Remove symbols whose assignment (RHS) is a scalar
-            # and is set in the first state.
-            if v in sdfg.arrays and isinstance(sdfg.arrays[v], dt.Scalar):
-                if any(isinstance(n, nodes.AccessNode) and n.data == v for n in fstate.nodes()):
-                    to_not_consider.add(k)
-
-        for k in to_not_consider:
-            del to_consider[k]
-
-        for k, v in to_consider.items():
-            del edge.assignments[k]
-            in_edge.assignments[k] = v
+        return moved
 
 
 class HoistState(transformation.SingleStateTransformation):

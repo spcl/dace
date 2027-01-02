@@ -59,8 +59,6 @@ Python-Frontend are automatically transformed using:
 - StateFusion
 - InMergeArrays
 - OutMergeArrays
-- RedundantArrayCopyingIn
-- RedundantArrayCopying
 - RedundantArray
 - RedundantSecondArray
 

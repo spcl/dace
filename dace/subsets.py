@@ -7,7 +7,7 @@ from functools import reduce
 import sympy as sp
 
 import dace.serialize
-from dace import symbolic
+from dace import journal, symbolic
 from dace.config import Config
 
 
@@ -586,6 +586,8 @@ class Range(Subset):
         )
 
     def offset(self, other, negative, indices=None, offset_end=True):
+        if journal.open_journals:
+            journal.touch(self, self.ranges, self.tile_sizes)
         if other is None:
             return
         if not isinstance(other, Subset):
@@ -684,6 +686,8 @@ class Range(Subset):
         :param order: List or tuple of integers from 0 to self.dims() - 1,
                       indicating the desired order of the dimensions.
         """
+        if journal.open_journals:
+            journal.touch(self, self.ranges, self.tile_sizes)
         new_ranges = [self.ranges[o] for o in order]
         new_tile_sizes = [self.tile_sizes[o] for o in order]
         self.ranges = new_ranges
@@ -859,12 +863,17 @@ class Range(Subset):
         return self.ranges.__getitem__(key)
 
     def __setitem__(self, key, value):
+        if journal.open_journals:
+            journal.touch(self.ranges)
+
         # ``__init__`` coerces every bound; this path did not, so ``r[i] = (0, n - 1, 1)``
         # quietly put Python ints into a container whose contract says symbolic.
         def coerce(idx, v):
             if isinstance(v, (tuple, list)):
                 v = symbolic_range_tuple(v)
                 if len(v) == 4:
+                    if journal.open_journals:
+                        journal.touch(self.tile_sizes)
                     self.tile_sizes[idx] = v[3]
                 return v[:3]
             # Single-index write (e.g. the frontend replacing one dimension by an
@@ -949,6 +958,8 @@ class Range(Subset):
         :param offset: If True, will offset the non-ignored indices back so that they start with 0.
         :return: A list of dimension indices in the original subset, which remain in the squeezed result.
         """
+        if journal.open_journals:
+            journal.touch(self, self.ranges, self.tile_sizes)
         ignore_indices = ignore_indices or []
         shape = self.size()
         non_ones = []
@@ -993,6 +1004,8 @@ class Range(Subset):
         :param axes: The axes where the 0:1 ranges should be added.
         :return: A list of the actual axes where the 0:1 ranges were added.
         """
+        if journal.open_journals:
+            journal.touch(self, self.ranges, self.tile_sizes)
         result = []
         for axis in sorted(axes):
             self.ranges.insert(axis, (0, 0, 1))
@@ -1005,6 +1018,8 @@ class Range(Subset):
         return result
 
     def pop(self, dimensions):
+        if journal.open_journals:
+            journal.touch(self, self.ranges, self.tile_sizes)
         new_ranges = []
         new_tsizes = []
         for i in range(len(self.ranges)):
@@ -1023,12 +1038,21 @@ class Range(Subset):
     def replace(self, repl_dict):
         keys_by_name = symbolic.keys_by_free_name(repl_dict)
         for i, ((rb, re, rs), ts) in enumerate(zip(self.ranges, self.tile_sizes)):
-            self.ranges[i] = (
+            new_range = (
                 symbolic.subs_reachable(rb, repl_dict, keys_by_name),
                 symbolic.subs_reachable(re, repl_dict, keys_by_name),
                 symbolic.subs_reachable(rs, repl_dict, keys_by_name),
             )
-            self.tile_sizes[i] = symbolic.subs_reachable(ts, repl_dict, keys_by_name)
+            new_tile_size = symbolic.subs_reachable(ts, repl_dict, keys_by_name)
+            if journal.open_journals:
+                # An expression in which nothing is replaced comes back as the same object
+                unchanged = new_range[0] is rb and new_range[1] is re and new_range[2] is rs and new_tile_size is ts
+                if not unchanged:
+                    journal.touch(self.ranges)
+                    if new_tile_size is not ts:
+                        journal.touch(self.tile_sizes)
+            self.ranges[i] = new_range
+            self.tile_sizes[i] = new_tile_size
 
     def intersects(self, other: "Range"):
         type_error = False

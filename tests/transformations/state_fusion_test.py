@@ -3,7 +3,7 @@ import networkx as nx
 import numpy as np
 
 import dace
-from dace.transformation.interstate import StateFusion
+from dace.transformation.interstate import StateFusion, StateFusionExtended
 
 
 # Inter-state condition tests
@@ -479,17 +479,10 @@ def test_check_paths():
     )
     block_5.add_edge(tasklet_b5_on_m1, "p_m1_w", m1_b5_w, None, dace.Memlet("m1[0]"))
 
-    do_fuse = StateFusion()._check_paths(
-        first_state=block_0,
-        second_state=block_5,
-        match_nodes={qm_b0_w: qm_b5, m1_b0_w: m1_b5},
-        nodes_first=[q_b0_w],
-        nodes_second=[q_b5_w],
-        second_input={precip_fall_b5, m1_b5, qm_b5},
-        first_read=False,
-        second_read=False,
-    )
-    assert not do_fuse
+    # The second state writes ``q``, which a tasklet of the first state reads: fused or not, that write
+    # may only begin once the read is over
+    if sdfg.apply_transformations(StateFusion, validate=False):
+        assert nx.has_path(sdfg.nodes()[0].nx, tasklet_b0_on_m1, tasklet_b5_on_q)
 
 
 def test_one_ordered_writer_does_not_exempt_an_unordered_one():
@@ -540,8 +533,8 @@ def test_check_all_paths_checks_every_reader():
     second.add_edge(m2, None, t3, "i", dace.Memlet("m[0]"))
     second.add_edge(t3, "o", w, None, dace.Memlet("a[0]"))
 
-    assert not StateFusion()._check_all_paths(first, second, {m: m2}, [r1, r2], [w], True, False)
-    assert StateFusion()._check_all_paths(first, second, {m: m2}, [r1], [w], True, False)
+    assert not StateFusionExtended()._check_all_paths(first, second, {m: m2}, [r1, r2], [w], True, False)
+    assert StateFusionExtended()._check_all_paths(first, second, {m: m2}, [r1], [w], True, False)
 
 
 def test_subset_union_memlets_may_intersect():
@@ -556,7 +549,7 @@ def test_subset_union_memlets_may_intersect():
         state.in_edges(write)[0].data.subset = dace.subsets.SubsetUnion([dace.subsets.Range.from_string("0:4")])
         states.append((state, write))
     (first, a1), (second, a2) = states
-    assert StateFusion.memlets_intersect(first, [a1], False, second, [a2], False)
+    assert StateFusionExtended.memlets_intersect(first, [a1], False, second, [a2], False)
 
 
 def test_copy_without_other_subset_is_compared_at_its_destination():

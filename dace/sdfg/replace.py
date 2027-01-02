@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import sympy as sp
 
 import dace
-from dace import data, dtypes, properties, symbolic
+from dace import data, dtypes, journal, properties, symbolic
 from dace.codegen import cppunparse
 from dace.frontend.python.astutils import ASTFindReplace
 from dace.memlet import Memlet
@@ -204,6 +204,32 @@ def declared_ctype(name: str, sdfg: Optional["dace.SDFG"]) -> str | None:
     return None
 
 
+def code_mentions(statements: list[ast.AST], repl: dict[Any, Any]) -> bool:
+    """
+    Tells whether replacing names in Python statements can change them: whether one of the names to replace is an
+    identifier or the name of a keyword argument in the statements.
+
+    :param statements: The statements.
+    :param repl: The replacements, by name or by ``ast.Name`` node.
+    :return: False only if the replacement leaves the statements as they are.
+    """
+    names = set()
+    for key in repl:
+        if isinstance(key, str):
+            names.add(key)
+        elif isinstance(key, ast.Name):
+            names.add(key.id)
+        else:
+            return True
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and node.id in names:
+                return True
+            if isinstance(node, ast.keyword) and node.arg in names:
+                return True
+    return False
+
+
 def replace_in_codeblock(
     codeblock: properties.CodeBlock,
     repl: dict[str, str],
@@ -229,6 +255,8 @@ def replace_in_codeblock(
                 active_replacements.add(name)
 
             if prefix:
+                if journal.open_journals:
+                    journal.touch(codeblock)
                 codeblock.code = prefix + code
                 if node and isinstance(node, dace.nodes.Tasklet):
                     # Ignore replaced symbols since they no longer exist as reads
@@ -240,6 +268,10 @@ def replace_in_codeblock(
             )
 
     elif codeblock.code is not None:
+        if journal.open_journals and code_mentions(codeblock.code, repl):
+            # The statements are rewritten in place, and the journal holds them by reference
+            journal.touch(codeblock)
+            codeblock.code = deepcopy(codeblock.code)
         afr = ASTFindReplace(repl)
         for stmt in codeblock.code:
             afr.visit(stmt)
@@ -309,10 +341,14 @@ def replace_properties_dict(
         pname = propclass.attr_name
         if isinstance(propclass, properties.SymbolicProperty):
             # NOTE: `propval` can be a numeric constant instead of a symbolic expression.
-            if not symbolic.issymbolic(propval):
-                setattr(node, pname, _internal_replace(symbolic.pystr_to_symbolic(str(propval)), symrepl))
-            else:
-                setattr(node, pname, _internal_replace(propval, symrepl))
+            # A plain number becomes an expression. An expression in which nothing is replaced, among them every
+            # constant, comes back as the same object.
+            value = propval
+            if not isinstance(value, (sp.Basic, symbolic.SymExpr)):
+                value = symbolic.pystr_to_symbolic(str(value))
+            new_value = _internal_replace(value, symrepl)
+            if new_value is not propval:
+                setattr(node, pname, new_value)
         elif isinstance(propclass, properties.DataProperty):
             if propval in repl:
                 setattr(node, pname, repl[propval])
@@ -320,7 +356,9 @@ def replace_properties_dict(
             # A Range is mutable: substitute in place, which keeps its tile sizes.
             propval.replace(symrepl)
         elif isinstance(propclass, properties.ShapeProperty):
-            setattr(node, pname, _replsym(list(propval), symrepl))
+            new_shape = _replsym(list(propval), symrepl)
+            if any(new is not old for new, old in zip(new_shape, propval)):
+                setattr(node, pname, new_shape)
         elif isinstance(propclass, properties.CodeProperty):
             # Don't replace variables that appear as an input or an output
             # connector, as this should shadow the outer declaration.
@@ -331,11 +369,16 @@ def replace_properties_dict(
             replace_in_codeblock(propval, reduced_repl, node, sdfg)
         elif isinstance(propclass, properties.DictProperty) and pname == "symbol_mapping":
             # Symbol mappings for nested SDFGs
-            for symname, sym_mapping in propval.items():
+            for symname, old_mapping in propval.items():
+                sym_mapping = old_mapping
                 # A string round trip re-mints every symbol in the value with the default dtype and no assumptions.
                 if not isinstance(sym_mapping, sp.Basic):
                     sym_mapping = symbolic.pystr_to_symbolic(str(sym_mapping))
-                propval[symname] = _internal_replace(sym_mapping, symrepl)
+                new_mapping = _internal_replace(sym_mapping, symrepl)
+                if new_mapping is not old_mapping:
+                    if journal.open_journals:
+                        journal.touch(propval)
+                    propval[symname] = new_mapping
         elif isinstance(propclass, properties.ListProperty):
             newval = [replace_list_property_item(item, propclass.element_type, repl, symrepl) for item in propval]
             if any(new is not old for new, old in zip(newval, propval)):
@@ -350,6 +393,8 @@ def replace_properties(
 
 def replace_datadesc_names(sdfg: "dace.SDFG", repl: dict[str, str]):
     """Reduced form of replace which only replaces data descriptor names."""
+    if journal.open_journals:
+        journal.touch(sdfg.arrays, sdfg.constants_prop)
     # Replace in descriptor repository
     for aname, aval in list(sdfg.arrays.items()):
         if aname in repl:

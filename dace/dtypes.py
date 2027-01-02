@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -1908,6 +1909,86 @@ def validate_name(name):
         if namere.match(token) is None:
             return False
     return True
+
+
+#: Schedules that run on the host. They may enclose each other in any order.
+HOST_SCHEDULES = [
+    ScheduleType.MPI,
+    ScheduleType.CPU_Multicore,
+    ScheduleType.CPU_Persistent,
+]
+
+#: The schedules of each device. Inside of a scope with a schedule of one device, no schedule of another device and
+#: no host schedule can follow.
+DEVICE_SCHEDULES: dict[str, list[ScheduleType]] = {
+    "GPU": GPU_SCHEDULES,
+    "SVE": [ScheduleType.SVE_Map],
+    "Snitch": [ScheduleType.Snitch, ScheduleType.Snitch_Multicore],
+}
+
+#: The GPU schedules from the coarsest to the finest. Inside of a GPU kernel, a schedule can only be followed by
+#: finer ones (levels may be left out), and ``GPU_Device`` by another ``GPU_Device``.
+GPU_SCHEDULE_HIERARCHY = [
+    ScheduleType.GPU_Persistent,
+    ScheduleType.GPU_Device,
+    ScheduleType.GPU_Chiplet,
+    ScheduleType.GPU_ThreadBlockCluster,
+    ScheduleType.GPU_ThreadBlock,
+    ScheduleType.GPU_Warp,
+]
+
+
+def device_of_schedule(schedule: ScheduleType) -> str | None:
+    """
+    Names the device that a schedule is specific to.
+
+    :param schedule: The schedule.
+    :return: A key of :data:`DEVICE_SCHEDULES`, or None for a host schedule, ``Sequential`` and ``Default``.
+    """
+    for device, schedules in DEVICE_SCHEDULES.items():
+        if schedule in schedules:
+            return device
+    return None
+
+
+def can_nest_schedule(enclosing: Sequence[ScheduleType], schedule: ScheduleType) -> bool:
+    """
+    Identifies whether a scope with a schedule can be placed inside of scopes with given schedules.
+
+    * ``Sequential`` (and ``Default``, which stands for the schedule that its surroundings imply) can be anywhere.
+    * Host schedules (:data:`HOST_SCHEDULES`) can be at the top level and inside of each other, in any order.
+    * Once a scope has a schedule of a device (:data:`DEVICE_SCHEDULES`), the scopes inside of it can only have
+      schedules of that device, or be sequential.
+    * On a GPU, ``GPU_Device`` and ``GPU_Persistent`` begin a kernel, and only they can follow host schedules.
+      Inside of a kernel, a schedule must be finer than the GPU schedule around it
+      (:data:`GPU_SCHEDULE_HIERARCHY`); a ``GPU_Device`` scope can also be inside of another one.
+
+    :param enclosing: The schedules of the enclosing scopes, outermost first.
+    :param schedule: The schedule of the scope to place.
+    :return: True if the scope can be placed there, False otherwise.
+    """
+    if schedule in (ScheduleType.Sequential, ScheduleType.Default):
+        return True
+    device = device_of_schedule(schedule)
+    enclosing_devices = [device_of_schedule(outer) for outer in enclosing]
+    current_device = next((outer for outer in enclosing_devices if outer is not None), None)
+    if current_device is None:
+        # On the host: host schedules in any order, and the schedules with which a device begins
+        if device == "GPU":
+            return schedule in GPU_KERNEL_SCHEDULES
+        return True
+    if device != current_device:
+        return False
+    if device != "GPU":
+        return True
+    around = next(outer for outer in reversed(list(enclosing)) if device_of_schedule(outer) == "GPU")
+    outer_level = GPU_SCHEDULE_HIERARCHY.index(around)
+    level = GPU_SCHEDULE_HIERARCHY.index(schedule)
+    if schedule == ScheduleType.GPU_Persistent:
+        return False
+    if schedule == ScheduleType.GPU_Device:
+        return around in GPU_KERNEL_SCHEDULES
+    return level > outer_level
 
 
 def can_access(schedule: ScheduleType, storage: StorageType):

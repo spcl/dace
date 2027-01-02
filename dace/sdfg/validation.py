@@ -609,7 +609,7 @@ def validate_state(
     from dace.config import Config
     from dace.sdfg import nodes as nd
     from dace.sdfg import utils as sdutil
-    from dace.sdfg.scope import is_devicelevel_gpu, scope_contains_scope
+    from dace.sdfg.scope import enclosing_schedules, is_devicelevel_gpu, schedule_nesting_error, scope_contains_scope
 
     sdfg = sdfg or state.parent
     state_id = state_id if state_id is not None else state.parent_graph.node_id(state)
@@ -650,6 +650,8 @@ def validate_state(
         raise InvalidSDFGError("State should be acyclic but contains cycles", state.parent_graph, state_id)
 
     scope = state.scope_dict()
+    # The schedules of the scopes around the state, looked up when the first node with a schedule needs them
+    schedules_above_state = None
 
     for nid, node in enumerate(state.nodes()):
         # Reference check
@@ -685,6 +687,16 @@ def validate_state(
 
         # Scope tests
         ########################################
+        if isinstance(node, (nd.EntryNode, nd.LibraryNode)) and node.schedule not in (
+            dtypes.ScheduleType.Sequential,
+            dtypes.ScheduleType.Default,
+        ):
+            if schedules_above_state is None:
+                schedules_above_state = enclosing_schedules(state, None)
+            nesting_error = schedule_nesting_error(state, node, schedules_above_state)
+            if nesting_error is not None:
+                raise InvalidSDFGNodeError(nesting_error, state.parent_graph, state_id, nid)
+
         if isinstance(node, nd.EntryNode):
             try:
                 state.exit_node(node)

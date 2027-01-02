@@ -18,8 +18,13 @@ from dace.transformation import transformation
 from dace.transformation.refusal import Refusal
 
 DACE_ROOT = pathlib.Path(dace.__file__).parent
-# ``can_be_applied`` methods that do not belong to transformations (they match memlet patterns)
-OTHER_CAN_BE_APPLIED = {"sdfg/propagation.py", "sdfg/analysis/writeset_underapproximation.py"}
+# ``can_be_applied`` functions that do not belong to transformations: two match memlet patterns, and the one of the
+# safe package passes on what the change it is given returns
+OTHER_CAN_BE_APPLIED = {
+    "sdfg/propagation.py",
+    "sdfg/analysis/writeset_underapproximation.py",
+    "transformation/safe/composition.py",
+}
 
 
 class RefuseEveryTasklet(transformation.SingleStateTransformation):

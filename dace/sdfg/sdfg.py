@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
 import dace
 import dace.serialize
 from dace import data as dt
-from dace import dtypes, hooks, symbolic, utils
+from dace import dtypes, hooks, journal, symbolic, utils
 from dace import memlet as mm
 from dace import subsets as sbs
 from dace.config import Config
@@ -161,18 +161,24 @@ def _replace_dict_keys(d, old, new):
     if old in d:
         if new in d:
             warnings.warn(f'"{new}" already exists in SDFG')
+        if journal.open_journals:
+            journal.touch(d)
         d[new] = d[old]
         del d[old]
 
 
 def _remove_dict_keys(d, old):
     if old in d:
+        if journal.open_journals:
+            journal.touch(d)
         del d[old]
 
 
 def _replace_dict_values(d, old, new):
     for k, v in d.items():
         if v == old:
+            if journal.open_journals:
+                journal.touch(d)
             d[k] = new
 
 
@@ -490,10 +496,14 @@ class InterstateEdge:
             replacer = astutils.ASTFindReplace(repl)
             vast = replacer.visit(ast.parse(v))
             if replacer.replace_count > 0:
+                if journal.open_journals:
+                    journal.touch(self.assignments)
                 self.assignments[k] = astutils.unparse(vast)
         replacer = astutils.ASTFindReplace(repl)
         condition = replacer.visit(ast.parse(self.condition.as_string))
         if replacer.replace_count > 0:
+            if journal.open_journals:
+                journal.touch(self)
             self.condition.as_string = astutils.unparse(condition)
             self._uncond = None
             self._cond_sympy = None
@@ -1076,6 +1086,8 @@ class SDFG(ControlFlowRegion):
                     _remove_dict_keys(self._arrays, name)
                     if name in self.symbols:
                         old_sym = self.symbols[name]
+                        if journal.open_journals:
+                            journal.touch(self.symbols)
                         del self.symbols[name]
                         new_syms = symrepl[symbolic.pystr_to_symbolic(name)].free_symbols
                         self.symbols.update({str(s): old_sym for s in new_syms})
@@ -1107,6 +1119,8 @@ class SDFG(ControlFlowRegion):
                 raise FileExistsError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
         if not isinstance(stype, dtypes.typeclass):
             stype = dtypes.dtype_to_typeclass(stype)
+        if journal.open_journals:
+            journal.touch(self.symbols)
         self.symbols[name] = stype
         return name
 
@@ -1115,10 +1129,14 @@ class SDFG(ControlFlowRegion):
 
         :param name: Symbol name.
         """
+        if journal.open_journals:
+            journal.touch(self.symbols)
         del self.symbols[name]
         # Clean up from symbol mapping if this SDFG is nested
         nsdfg = self.parent_nsdfg_node
         if nsdfg is not None and name in nsdfg.symbol_mapping:
+            if journal.open_journals:
+                journal.touch(nsdfg.symbol_mapping)
             del nsdfg.symbol_mapping[name]
 
     @property
@@ -1466,6 +1484,8 @@ class SDFG(ControlFlowRegion):
                     "statement of a control flow block, or the symbol mapping of a nested SDFG."
                 )
 
+        if journal.open_journals:
+            journal.touch(self._arrays)
         del self._arrays[name]
 
     def reset_sdfg_list(self):
@@ -1568,17 +1588,25 @@ class SDFG(ControlFlowRegion):
 
     @parent.setter
     def parent(self, value):
+        if journal.open_journals:
+            journal.touch(self)
         self._parent = value
 
     @parent_sdfg.setter
     def parent_sdfg(self, value):
+        if journal.open_journals:
+            journal.touch(self)
         self._parent_sdfg = value
 
     @parent_nsdfg_node.setter
     def parent_nsdfg_node(self, value):
+        if journal.open_journals:
+            journal.touch(self)
         self._parent_nsdfg_node = value
 
     def remove_node(self, node: SDFGState):
+        if journal.open_journals:
+            journal.touch(self)
         if node is self._cached_start_block:
             self._cached_start_block = None
         return super().remove_node(node)
@@ -2426,6 +2454,8 @@ class SDFG(ControlFlowRegion):
                     sdfg.add_symbol(sym.name, sym.dtype)
 
         # Add the data descriptor to the SDFG and all symbols that are not yet known.
+        if journal.open_journals:
+            journal.touch(self._arrays)
         self._arrays[name] = datadesc
         _add_symbols(self, datadesc)
 

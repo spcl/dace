@@ -880,11 +880,11 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
         if isinstance(scope_node, nd.EntryNode):
             remove_inner_connector(e.src_conn)
             for e in edges_by_connector[conn]:
-                e._src_conn = data_to_conn[odata]
+                e.src_conn = data_to_conn[odata]
         else:
             remove_inner_connector(e.dst_conn)
             for e in edges_by_connector[conn]:
-                e._dst_conn = data_to_conn[odata]
+                e.dst_conn = data_to_conn[odata]
 
     return consolidated
 
@@ -1562,7 +1562,8 @@ def fuse_states(sdfg: SDFG, permissive: bool = False, progress: bool = None) -> 
 
     :param sdfg: The SDFG to transform.
     :param permissive: If True, operates in permissive mode, which ignores some
-                       race condition checks.
+                       race condition checks when fusing blocks other than states. Two states
+                       are only fused if their order of reads and writes is kept.
     :param progress: If True, prints out a progress bar of fusion (may be
                      inaccurate, requires ``tqdm``). If None, prints out
                      progress if over 5 seconds have passed. If False, never
@@ -1570,6 +1571,7 @@ def fuse_states(sdfg: SDFG, permissive: bool = False, progress: bool = None) -> 
     :return: The total number of states fused.
     """
     from dace.transformation.interstate import BlockFusion, StateFusion  # Avoid import loop
+    from dace.transformation.refusal import Refusal  # Avoid import loop
 
     if progress is None and not config.Config.get_bool("progress"):
         progress = False
@@ -1609,8 +1611,7 @@ def fuse_states(sdfg: SDFG, permissive: bool = False, progress: bool = None) -> 
                         candidate = {StateFusion.first_state: u, StateFusion.second_state: v}
                         sf = StateFusion()
                         sf.setup_match(cfg, cfg.cfg_id, -1, candidate, 0, override=True)
-                        if sf.can_be_applied(cfg, 0, sd, permissive=permissive):
-                            sf.apply(cfg, sd)
+                        if not isinstance(sf.apply_or_refuse(cfg, sd), Refusal):
                             applied += 1
                             counter += 1
                             if progress:

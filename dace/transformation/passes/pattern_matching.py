@@ -126,6 +126,26 @@ class PatternMatchAndApply(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return any(p.should_reapply(modified) for p in self.transformations)
 
+    def _apply_unless_applied(
+        self, match: xf.PatternTransformation, sdfg: SDFG, pipeline_results: dict[str, Any]
+    ) -> Any | None:
+        """
+        Applies a match, unless matching has applied it already (see ``apply_with`` of ``match_patterns``).
+
+        :param match: The match.
+        :param sdfg: The SDFG that the pass runs on.
+        :param pipeline_results: The results of the passes that ran before.
+        :return: The result of the transformation.
+        """
+        if isinstance(match, xf.TransactionalTransformation) and match.applied_while_matching:
+            return match.result_of_matching
+        tcfg = sdfg.cfg_list[match.cfg_id]
+        graph = tcfg.node(match.state_id) if match.state_id >= 0 else tcfg
+        # Set previous pipeline results
+        match._pipeline_results = pipeline_results
+        match.permissive = self.permissive
+        return match.apply(graph, tcfg.sdfg)
+
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[Any]]:
         applied_transformations = collections.defaultdict(list)
 
@@ -133,18 +153,16 @@ class PatternMatchAndApply(ppl.Pass):
         for xform in self.transformations:
             # Find only the first match. No metadata: the cached one covers all transformations and would
             #  override `[xform]`.
-            match = next(match_patterns(sdfg, [xform], permissive=self.permissive, states=self.states), None)
+            match = next(
+                match_patterns(
+                    sdfg, [xform], permissive=self.permissive, states=self.states, apply_with=pipeline_results
+                ),
+                None,
+            )
             if match is None:
                 continue
 
-            tcfg = sdfg.cfg_list[match.cfg_id]
-            graph = tcfg.node(match.state_id) if match.state_id >= 0 else tcfg
-
-            # Set previous pipeline results
-            match._pipeline_results = pipeline_results
-            match.permissive = self.permissive
-
-            result = match.apply(graph, tcfg.sdfg)
+            result = self._apply_unless_applied(match, sdfg, pipeline_results)
             applied_transformations[type(match).__name__].append(result)
             if self.validate_all:
                 sdfg.validate()
@@ -202,16 +220,12 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
         applied_transformations: dict[str, Any],
     ):
         tcfg = sdfg.cfg_list[match.cfg_id]
-        graph = tcfg.node(match.state_id) if match.state_id >= 0 else tcfg
-
-        # Set previous pipeline results
-        match._pipeline_results = pipeline_results
-        match.permissive = self.permissive
 
         if self.validate_all:
+            # The match can only be printed before it is applied; matching does not apply it then
             match_name = match.print_match(tcfg)
 
-        applied_transformations[type(match).__name__].append(match.apply(graph, tcfg.sdfg))
+        applied_transformations[type(match).__name__].append(self._apply_unless_applied(match, sdfg, pipeline_results))
         if self.progress or (self.progress is None and (time.time() - start) > 5):
             print(
                 "Applied {}.\r".format(", ".join(["%d %s" % (len(v), k) for k, v in applied_transformations.items()])),
@@ -256,7 +270,12 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                             # We pass 'metadata=None' here to ensure that the pattern matching does not rely on
                             #  the cached order of transformations.
                             match_patterns(
-                                sdfg, permissive=self.permissive, patterns=[xform], states=self.states, metadata=None
+                                sdfg,
+                                permissive=self.permissive,
+                                patterns=[xform],
+                                states=self.states,
+                                metadata=None,
+                                apply_with=None if self.validate_all else pipeline_results,
                             ),
                             None,
                         )
@@ -276,7 +295,12 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                 applied = False
                 matched_pattern = next(
                     match_patterns(
-                        sdfg, permissive=self.permissive, patterns=xforms, states=self.states, metadata=self._metadata
+                        sdfg,
+                        permissive=self.permissive,
+                        patterns=xforms,
+                        states=self.states,
+                        metadata=self._metadata,
+                        apply_with=None if self.validate_all else pipeline_results,
                     ),
                     None,
                 )
@@ -418,10 +442,14 @@ def _try_to_match_transformation(
     state_id: int,
     permissive: bool,
     options: dict[str, Any],
+    apply_with: dict[str, Any] | None = None,
 ) -> xf.PatternTransformation | None:
     """
     Helper function that tries to instantiate a pattern match into a
     transformation object.
+
+    :param apply_with: If not None, a transactional transformation is applied as soon as it matches, with these
+                       pipeline results (see ``match_patterns``).
     """
     # `collapse_multigraph_to_nx` numbers the nodes in the order of `graph.nodes()`, so the index of
     # a node in the collapsed graph is its node ID; `graph.node_id` would find it by a linear scan.
@@ -443,7 +471,12 @@ def _try_to_match_transformation(
 
         cfg_id = graph.parent_graph.cfg_id if isinstance(graph, SDFGState) else graph.cfg_id
         match.setup_match(sdfg, cfg_id, state_id, subgraph, expr_idx, options=options)
-        match_found = match.can_be_applied(graph, expr_idx, sdfg, permissive=permissive)
+        match_found = None
+        if apply_with is not None and isinstance(match, xf.TransactionalTransformation):
+            # The caller applies every match: a transformation that is written as one method runs once
+            match_found = match.apply_while_matching(graph, sdfg, permissive, apply_with)
+        if match_found is None:
+            match_found = match.can_be_applied(graph, expr_idx, sdfg, permissive=permissive)
     except Exception as e:
         if Config.get_bool("optimizer", "match_exception"):
             raise
@@ -587,6 +620,7 @@ def match_patterns(
     metadata: PatternMetadataType | None = None,
     states: list[SDFGState] | None = None,
     options: list[dict[str, Any]] | None = None,
+    apply_with: dict[str, Any] | None = None,
 ):
     """Returns a generator of Transformations that match the input SDFG.
     Ordered by SDFG ID.
@@ -601,6 +635,11 @@ def match_patterns(
                    transformations on this list.
     :param options: An optional iterable of transformation parameter
                     dictionaries.
+    :param apply_with: For callers that apply every match they take from the generator, and then stop using it:
+                       the pipeline results to apply with. A transactional transformation
+                       (:class:`~dace.transformation.transformation.TransactionalTransformation`) is then applied
+                       as soon as it matches, instead of being applied, undone and applied again; its
+                       ``applied_while_matching`` is set, and the caller must not apply it once more.
     :return: A list of PatternTransformation objects that match.
     """
 
@@ -631,7 +670,7 @@ def match_patterns(
         for xform, expr_idx, nxpattern, matcher, opts in interstate_transformations:
             for subgraph in matcher(digraph, nxpattern, node_match, edge_match):
                 match = _try_to_match_transformation(
-                    cfr, digraph, subgraph, cfr.sdfg, xform, expr_idx, nxpattern, -1, permissive, opts
+                    cfr, digraph, subgraph, cfr.sdfg, xform, expr_idx, nxpattern, -1, permissive, opts, apply_with
                 )
                 if match is not None:
                     yield match
@@ -650,7 +689,17 @@ def match_patterns(
             for xform, expr_idx, nxpattern, matcher, opts in singlestate_transformations:
                 for subgraph in matcher(digraph, nxpattern, node_match, edge_match):
                     match = _try_to_match_transformation(
-                        state, digraph, subgraph, cfr.sdfg, xform, expr_idx, nxpattern, state_id, permissive, opts
+                        state,
+                        digraph,
+                        subgraph,
+                        cfr.sdfg,
+                        xform,
+                        expr_idx,
+                        nxpattern,
+                        state_id,
+                        permissive,
+                        opts,
+                        apply_with,
                     )
                     if match is not None:
                         yield match

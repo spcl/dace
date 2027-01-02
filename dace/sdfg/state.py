@@ -25,7 +25,7 @@ import sympy
 import dace
 import dace.serialize
 from dace import data as dt
-from dace import dtypes, serialize, symbolic, utils
+from dace import dtypes, journal, serialize, symbolic, utils
 from dace import memlet as mm
 from dace import subsets as sbs
 from dace.frontend.python import astutils
@@ -579,6 +579,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         Clears the cached results for the scope_dict function.
         For use when the graph mutates (e.g., new edges/nodes, deletions).
         """
+        if journal.open_journals:
+            journal.touch(self)
         self._scope_dict_toparent_cached = None
         self._scope_dict_tochildren_cached = None
         self._scope_tree_cached = None
@@ -1451,9 +1453,13 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
 
     @label.setter
     def label(self, label: str):
+        if journal.open_journals:
+            journal.touch(self)
         self._label = label
         # An in-place rename reserves the new name in the parent region too
         if self._parent_graph is not None:
+            if journal.open_journals:
+                journal.touch(self._parent_graph._labels)
             self._parent_graph._labels.add(label)
 
     @property
@@ -1466,6 +1472,8 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
 
     @sdfg.setter
     def sdfg(self, sdfg: "SDFG"):
+        if journal.open_journals:
+            journal.touch(self)
         self._sdfg = sdfg
 
     @property
@@ -1474,6 +1482,8 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
 
     @parent_graph.setter
     def parent_graph(self, parent: Optional["ControlFlowRegion"]):
+        if journal.open_journals:
+            journal.touch(self)
         self._parent_graph = parent
 
     @property
@@ -3069,6 +3079,8 @@ class AbstractControlFlowRegion(
             all_cfgs = list(self.all_control_flow_regions(recursive=True))
             seen = set()
             for i, g in enumerate(all_cfgs):
+                if journal.open_journals:
+                    journal.touch(g)
                 g._cfg_list = all_cfgs
                 # Also record the position of each CFG (its ``cfg_id``, i.e., its first occurrence in the list)
                 if id(g) not in seen:
@@ -3202,6 +3214,8 @@ class AbstractControlFlowRegion(
         :param v: Destination node.
         :param edge: The edge to add.
         """
+        if journal.open_journals:
+            journal.touch(self)
         if not isinstance(src, ControlFlowBlock):
             raise TypeError("Expected ControlFlowBlock, got " + str(type(src)))
         if not isinstance(dst, ControlFlowBlock):
@@ -3236,6 +3250,8 @@ class AbstractControlFlowRegion(
                                Used when building many regions at once (e.g., during deserialization), in which case
                                the caller must call ``reset_cfg_list`` once the SDFG is complete.
         """
+        if journal.open_journals:
+            journal.touch(self, self._labels, node)
         if not isinstance(node, ControlFlowBlock):
             raise TypeError("Expected ControlFlowBlock, got " + str(type(node)))
 
@@ -3270,6 +3286,8 @@ class AbstractControlFlowRegion(
             self._cached_start_block = node
 
     def remove_node(self, node):
+        if journal.open_journals:
+            journal.touch(self)
         # `_start_block` is an index into the node list, so any removal invalidates it:
         # the indices of later nodes shift down, leaving it pointing at a different block
         # or past the end. Re-resolve it by identity around the removal.
@@ -3613,6 +3631,8 @@ class AbstractControlFlowRegion(
 
         :param block_id: The node ID (use `node_id(block)`) of the block to set.
         """
+        if journal.open_journals:
+            journal.touch(self)
         if block_id < 0 or block_id >= self.number_of_nodes():
             raise ValueError("Invalid state ID")
         self._start_block = block_id
@@ -4354,6 +4374,8 @@ class ConditionalBlock(AbstractControlFlowRegion):
         :param branch: The region executed if the condition holds.
         :param reset_cfg_list: If False, does not update the CFG list of the SDFG (see ``ControlFlowRegion.add_node``).
         """
+        if journal.open_journals:
+            journal.touch(self, self._branches, self._labels, branch)
         if condition is not None and not isinstance(condition, CodeBlock):
             condition = CodeBlock(condition)
         self._branches.append([condition, branch])
@@ -4369,6 +4391,8 @@ class ConditionalBlock(AbstractControlFlowRegion):
             self.reset_cfg_list()
 
     def remove_branch(self, branch: ControlFlowRegion):
+        if journal.open_journals:
+            journal.touch(self)
         self._branches = [(c, b) for c, b in self._branches if b is not branch]
 
     def get_meta_codeblocks(self):

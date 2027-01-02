@@ -87,6 +87,17 @@ class Refusal:
             text += f" ({self.cause})"
         return text
 
+    def described(self) -> "Refusal":
+        """
+        Returns this refusal with its elements put into words now. A refusal keeps the parts of the program that it
+        refers to and describes them when it is printed; one that refers to parts which are about to be undone
+        (nodes that a transaction added, for example) has to describe them before.
+
+        :return: A refusal with the same reason and cause, whose elements are texts.
+        """
+        cause = None if self.cause is None else self.cause.described()
+        return Refusal(self.reason, *(describe(element) for element in self.elements), cause=cause)
+
     def __repr__(self) -> str:
         arguments = [repr(self.reason)] + [repr(element) for element in self.elements]
         if self.cause is not None:
