@@ -307,11 +307,14 @@ def known_disjoint(first: Use, second: Use) -> bool:
         return False
     if any(size != 1 for size in first.region.tile_sizes + second.region.tile_sizes):
         return False
+    if first.region == second.region:
+        return False
     for (begin, _, step), (other_begin, _, other_step) in zip(first.region.ranges, second.region.ranges):
         # Two ranges of the same step never meet if their first elements are not a multiple of the step apart
-        distance = symbolic.simplify(begin - other_begin)
-        if step == other_step and step.is_Integer and distance.is_Integer and step > 1 and distance % step != 0:
-            return True
+        if step == other_step and symbolic.pystr_to_symbolic(step).is_Integer and step > 1:
+            distance = symbolic.simplify(begin - other_begin)
+            if distance.is_Integer and distance % step != 0:
+                return True
     try:
         return first.region.intersects(second.region) is False
     except TypeError:

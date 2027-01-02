@@ -652,6 +652,64 @@ def test_merge_states_keeps_the_order_of_side_effects():
         check_result(sdfg)
 
 
+def make_two_writes(name: str, first_range: str, second_range: str) -> tuple[SDFG, list[SDFGState]]:
+    """
+    Makes a program of two states, each of which writes the elements of ``out`` in a range from the same elements
+    of ``inp``: the first state adds one, the second state adds two.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("inp", [20], dace.float64)
+    sdfg.add_array("out", [20], dace.float64)
+    states = []
+    for index, map_range in enumerate((first_range, second_range)):
+        state = sdfg.add_state(f"write_{index}", is_start_block=index == 0)
+        state.add_mapped_tasklet(
+            f"write_{index}",
+            {"i": map_range},
+            {"value": Memlet("inp[i]")},
+            f"result = value + {index + 1}",
+            {"result": Memlet("out[i]")},
+            external_edges=True,
+        )
+        states.append(state)
+    sdfg.add_edge(states[0], states[1], InterstateEdge())
+    sdfg.validate()
+    return sdfg, states
+
+
+def test_merge_states_knows_disjoint_regions():
+    """
+    Two writes to one container have no order if they are known to touch no common element: their ranges do not
+    overlap, or have one step and begin at elements that are not a multiple of the step apart.
+    """
+    for case, (first_range, second_range) in enumerate((("0:5", "5:10"), ("0:10:2", "1:10:2"), ("3:12:3", "1:10:3"))):
+        sdfg, states = make_two_writes(f"merge_states_disjoint_{case}", first_range, second_range)
+        assert merge_states(states[0], states[1]) is True
+        assert sdfg.number_of_nodes() == 1
+        sdfg.validate()
+        inp = numpy.random.default_rng(29).random(20)
+        out = numpy.zeros(20)
+        expected = numpy.zeros(20)
+        for offset, subset in enumerate((first_range, second_range)):
+            elements = slice(*(int(bound) for bound in subset.split(":")))
+            expected[elements] = inp[elements] + offset + 1
+        sdfg(inp=inp, out=out)
+        assert numpy.allclose(out, expected)
+
+
+def test_merge_states_refuses_regions_that_may_overlap():
+    """
+    Two writes that may touch a common element keep their order, which one state does not give them: ranges that
+    overlap, ranges of one step whose first elements are a multiple of the step apart, and ranges of different
+    steps, of which nothing is known.
+    """
+    for case, (first_range, second_range) in enumerate((("0:6", "5:10"), ("0:10:2", "2:10:2"), ("0:10:2", "1:10:3"))):
+        sdfg, states = make_two_writes(f"merge_states_overlap_{case}", first_range, second_range)
+        before = serialize.dumps(sdfg.to_json())
+        assert not merge_states(states[0], states[1])
+        assert serialize.dumps(sdfg.to_json()) == before
+
+
 def test_merge_states_moves_nested_sdfgs():
     sdfg, states = make_program("merge_states_nested")
     inner = SDFG("inner")
@@ -802,6 +860,8 @@ if __name__ == "__main__":
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_the_head_of_a_cycle()
     test_merge_states_keeps_the_order_of_side_effects()
+    test_merge_states_knows_disjoint_regions()
+    test_merge_states_refuses_regions_that_may_overlap()
     test_merge_states_moves_nested_sdfgs()
     test_dissolve_region()
     test_dissolve_region_refuses()
