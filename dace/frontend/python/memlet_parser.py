@@ -82,6 +82,33 @@ def _parse_dim_atom(das, atom):
     return result
 
 
+def _wrap_negative_index(index, array, dim):
+    """Adds the dimension size to a negative index or slice bound: the Python frontend's cleaning of negative indices.
+
+    This is where ``A[-1]`` and ``A[-5:-1]`` keep their Python/NumPy meaning. It runs while the
+    Python source is parsed -- symbols are unspecialized and a folded negative constant is user
+    constant arithmetic (``A[-5 + 2]``) -- so a value that is negative here is one the user wrote
+    as negative. The SDFG IR never wraps a negative index (see :ref:`negative-indices`); a frontend
+    whose source language counts from the back of a dimension must do this itself, as here, and
+    nothing downstream may add a shape.
+
+    The size is read only when the index is negative: ``array`` may be a narrowed copy whose shape no
+    longer covers ``dim`` (nested subscripts such as ``A[i][j]``), and a positive index needs no size.
+
+    :param index: The parsed index or bound (a number or symbolic expression).
+    :param array: The data descriptor being indexed.
+    :param dim: The dimension of ``array`` the index belongs to.
+    :return: ``index + array.shape[dim]`` if ``index`` is provably negative, else ``index``.
+    """
+    try:
+        if index < 0:
+            return index + array.shape[dim]
+    except (TypeError, ValueError):
+        # An expression that does not compare symbolically is left as written
+        pass
+    return index
+
+
 def _fill_missing_slices(das, ast_ndslice, array, indices):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
@@ -106,17 +133,10 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             rb = _parse_dim_atom(das, dim[0] or 0)
             re = _parse_dim_atom(das, dim[1] or array.shape[indices[idx]]) - 1
             rs = _parse_dim_atom(das, dim[2] or 1)
-            # NOTE: try/except for cases where rb/re are not symbols/numbers
-            try:
-                if (rb < 0) == True:
-                    rb += array.shape[indices[idx]]
-            except (TypeError, ValueError):
-                pass
-            try:
-                if (re < 0) == True:
-                    re += array.shape[indices[idx]]
-            except (TypeError, ValueError):
-                pass
+            # Python counts a negative slice bound from the back of the dimension; the parser is the only
+            # place that adds the size, and ``end`` is adjusted by the ``- 1`` above already.
+            rb = _wrap_negative_index(rb, array, indices[idx])
+            re = _wrap_negative_index(re, array, indices[idx])
             ndslice[idx] = (rb, re, rs)
             offsets.append(idx)
             idx += 1
@@ -146,7 +166,8 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             idx += 1
             new_idx += 1
         elif isinstance(dim, ast.Name) and isinstance(dim.id, slice):
-            # slice literal
+            # slice literal -- a Python ``slice`` object written in the source, so its bounds count from the
+            # back of the dimension when negative, exactly like the tuple form above
             rb, re, rs = dim.id.start, dim.id.stop, dim.id.step
             if rb is None:
                 rb = 0
@@ -154,6 +175,9 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
                 re = array.shape[indices[idx]]
             if rs is None:
                 rs = 1
+
+            rb = _wrap_negative_index(rb, array, indices[idx])
+            re = _wrap_negative_index(re, array, indices[idx])
 
             ndslice[idx] = (rb, re - 1, rs)
             offsets.append(idx)  # a slice keeps its axis, even length-1
@@ -201,9 +225,8 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             idx += 1
             new_idx += 1
         else:
-            r = pyexpr_to_symbolic(das, dim)
-            if (r < 0) == True:
-                r += array.shape[indices[idx]]
+            # Single element, e.g. ``A[-1]``: the Python frontend's cleaning, as for the slice bounds above
+            r = _wrap_negative_index(pyexpr_to_symbolic(das, dim), array, indices[idx])
             ndslice[idx] = r
             idx += 1
             new_idx += 1

@@ -30,7 +30,8 @@ Main Limitations
 - Only the `range <https://docs.python.org/3/library/stdtypes.html#range>`_, :func:`parrange`, and :func:`~dace.frontend.python.interface.map` iterators are **directly** supported. Other iterators, e.g., `zip <https://docs.python.org/3/library/functions.html#zip>`_ may be **indirectly** supported through code preprocessing.
 - Recursion is not supported.
 - Using NumPy arrays with negative indices (at runtime) to wrap around the array is not allowed. Compile-time negative
-  values (such as -1) are supported.
+  values (such as -1) are supported: the frontend adds the dimension size while it parses them. See
+  :ref:`negative-indices`.
 
 Parsing Flow
 ------------
