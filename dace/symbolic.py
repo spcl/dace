@@ -761,6 +761,21 @@ def symlist(values):
     return result
 
 
+@lru_cache(maxsize=65536)
+def _basic_free_symbol_names(expr: sympy.Basic) -> frozenset[str]:
+    return frozenset(symlist(expr))
+
+
+def free_symbol_names(expr: "SymbolicType") -> frozenset[str]:
+    """
+    The names of the symbols that one expression depends on, as in ``symlist``. Since symbolic expressions are immutable,
+    the names are only collected once for equal expressions.
+    """
+    if isinstance(expr, SymExpr):
+        expr = expr.expr
+    return _basic_free_symbol_names(expr) if isinstance(expr, sympy.Basic) else frozenset(symlist(expr))
+
+
 def evaluate(expr: sympy.Basic | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
     """
     Evaluates an expression to a constant based on a mapping from symbols
@@ -3274,6 +3289,13 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
                 return None
 
     if any(args is None for args in args):
+        return False
+
+    # Most comparisons are of the same expression or of two numbers, which do not need the solver
+    a, b = (sympy.sympify(arg) for arg in args)
+    if a == b:
+        return True
+    if a.is_Integer and b.is_Integer:
         return False
 
     facts = []

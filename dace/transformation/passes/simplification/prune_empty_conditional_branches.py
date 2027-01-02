@@ -23,7 +23,8 @@ class PruneEmptyConditionalBranches(ppl.ControlFlowRegionPass):
         return ppl.Modifies.CFG
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.CFG
+        # Branches also become empty when their contents are removed
+        return modified & (ppl.Modifies.CFG | ppl.Modifies.Nodes)
 
     def apply(self, region: ControlFlowRegion, _) -> int | None:
         if not isinstance(region, ConditionalBlock):
@@ -65,6 +66,6 @@ class PruneEmptyConditionalBranches(ppl.ControlFlowRegionPass):
             region.parent_graph.remove_node(region)
 
         if removed_branches > 0:
-            region.reset_cfg_list()
+            region.invalidate_cfg_list()
             return removed_branches
         return None

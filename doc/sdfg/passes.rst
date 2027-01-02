@@ -117,15 +117,37 @@ values of each pass.
 A Pipeline in itself is a type of Pass, so it can be arbitrarily nested in other Pipelines. Its
 dependencies and modified elements are unions of the contained Pass objects.
 
-In every Pass, there are three optional pipeline-related methods that can be implemented:
+In every Pass, there are four optional pipeline-related methods that can be implemented:
 
   * ``depends_on``: Which other passes this pass requires
   * ``modifies``: Which elements of the SDFG does this Pass modify (used to avoid re-applying when unnecessary)
+  * ``modified_elements``: Given the return value of ``apply_pass``, which elements did the last application modify?
+    By default, everything in ``modifies``
   * ``should_reapply``: Given the modified elements of the SDFG, should this pass be rerun?
 
 So what kind of elements can be modified? We provide a flag object called :class:`~dace.transformation.pass_pipeline.Modifies`
 that specifies what type of elements in the graph to include. For example, ``Modifies.Memlets | Modifies.AccessNodes``
 tells the system that both were modified.
+
+A :class:`~dace.transformation.pass_pipeline.FixedPointPipeline` applies its passes until none of them modifies the SDFG.
+After the first round, it only applies passes that modified the SDFG in the previous round, and passes (or analyses that
+they depend on) that are affected by what was modified since they were last applied. This makes the methods above important
+for correctness as well as for performance:
+
+  * ``apply_pass`` must return ``None`` if, and only if, the SDFG was not modified. Any other value, including an empty set,
+    counts as a modification, and a pass that always reports one never reaches a fixed point.
+  * ``modifies`` and ``modified_elements`` must include every type of element that was modified.
+  * ``should_reapply`` may only return False if applying the pass again would have no effect or, for an analysis pass, would
+    return the same result. If unsure, return ``modified != Modifies.Nothing``.
+
+Use :func:`~dace.transformation.testing.check_pass_declarations` in tests to verify all of the above while a pipeline is
+applied to an SDFG:
+
+.. code-block:: python
+
+    from dace.transformation.testing import check_pass_declarations
+
+    check_pass_declarations(FixedPointPipeline([MyPass(), OtherPass()]), sdfg)
 
 To use an existing pipeline, all that is necessary is to instantiate it and call it. For example: ``MyPipeline().apply_pass(sdfg, {})``.
 To create a new pipeline from existing passes, instantiate the object with a list of Pass objects, or extend the

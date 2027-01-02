@@ -3,6 +3,7 @@
 
 import ast
 import re
+from collections import Counter
 from functools import lru_cache
 from typing import Any
 
@@ -18,14 +19,60 @@ from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
 
 
 @lru_cache(maxsize=16384, typed=True)
-def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
-    """Whether ``code_string`` provably reduces to the constant ``val``.
+def _is_plain_symbol(name: str) -> bool:
+    """Whether a name is an integer symbol without a known sign or value."""
+    sym = symbolic.pystr_to_symbolic(name)
+    return isinstance(sym, symbolic.symbol) and sym.is_integer and sym.is_nonnegative is None and sym.is_zero is None
 
-    A pure function of the condition string, so its sympy-heavy evaluation is memoized across the many
-    conditionals that share a guard and -- because the cache is module-level, not per-instance -- across
-    the ``FixedPointPipeline``'s repeated ``LiftTrivialIf`` re-invocations (a fresh pass instance each
-    time). ``typed=True`` per the codebase rule. The language gate lives in the calling method.
+
+def _depends_on_symbols(code_string: str) -> bool:
+    """Whether a condition is certain not to be constant, without evaluating it.
+
+    This is the case if it only consists of comparisons of symbols and numbers, or symbols themselves, and each of those
+    contains a symbol that is not used elsewhere. Whatever the values of the others, that symbol can make its comparison
+    true as well as false, so ``and``, ``or``, and ``not`` of the comparisons can also be both. Most conditions are of
+    this form, and evaluating them symbolically is slow.
     """
+    try:
+        root = ast.parse(code_string.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return False
+    counts = Counter(node.id for node in ast.walk(root) if isinstance(node, ast.Name))
+    if not all(_is_plain_symbol(name) for name in counts):
+        return False
+
+    def is_number(node: ast.AST, integer: bool) -> bool:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            node = node.operand
+        return isinstance(node, ast.Constant) and type(node.value) in ((int,) if integer else (int, float))
+
+    def visit(node: ast.AST) -> bool:
+        if isinstance(node, ast.BoolOp):
+            return all(visit(value) for value in node.values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return visit(node.operand)
+        if isinstance(node, ast.Name):
+            return counts[node.id] == 1
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            return False
+        # An integer symbol can be smaller or larger than any number, but only equal to integers
+        is_equality = isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+        if not is_equality and not isinstance(node.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+            return False
+        sides = (node.left, node.comparators[0])
+        return all(isinstance(side, ast.Name) or is_number(side, integer=is_equality) for side in sides) and any(
+            isinstance(side, ast.Name) and counts[side.id] == 1 for side in sides
+        )
+
+    return visit(root)
+
+
+@lru_cache(maxsize=16384, typed=True)
+def _constant_condition(code_string: str) -> bool | None:
+    """The constant that ``code_string`` provably reduces to, or None if there is none."""
+    if _depends_on_symbols(code_string):
+        return None
+
     # Primary: pystr_to_symbolic already handles Python and/or/not and comparison operators. We require
     # a concrete literal back -- bool() of an unevaluated sympy expression (e.g. ``A[0]`` -> Function(0))
     # is truthy, which would mis-classify dynamic conditions as trivial.
@@ -33,7 +80,7 @@ def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
         expr = symbolic.pystr_to_symbolic(code_string)
         result = symbolic.evaluate(expr, symbols={})
         if isinstance(result, (bool, int, sympy.Integer)) or result in (sympy.true, sympy.false):
-            return bool(result) is val
+            return bool(result)
     except Exception:
         pass
 
@@ -50,10 +97,23 @@ def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
         # bare ``except`` below would silently turn into "not a trivial condition".
         result = symbolic.evaluate(dace.symbolic.SymExpr(symbolic.symstr(simplified)), symbols={})
         if isinstance(result, (bool, int, sympy.Integer)) or result in (sympy.true, sympy.false):
-            return bool(result) is val
+            return bool(result)
     except Exception:
         pass
-    return False
+    return None
+
+
+@lru_cache(maxsize=16384, typed=True)
+def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
+    """Whether ``code_string`` provably reduces to the constant ``val``.
+
+    A pure function of the condition string, so its sympy-heavy evaluation is memoized across the many
+    conditionals that share a guard and -- because the cache is module-level, not per-instance -- across
+    the ``FixedPointPipeline``'s repeated ``LiftTrivialIf`` re-invocations (a fresh pass instance each
+    time). ``typed=True`` per the codebase rule. The language gate lives in the calling method. A condition is
+    checked against both truth values, but only evaluated once.
+    """
+    return _constant_condition(code_string) is val
 
 
 class LiftTrivialIf(ppl.Pass):
@@ -74,14 +134,15 @@ class LiftTrivialIf(ppl.Pass):
     """
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.States
+        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # Re-run only when the number of control-flow blocks changed -- a ConditionalBlock added or
         # removed, or a loop peel that shifts an enclosing iteration range and can make a boundary
-        # guard newly trivial. Interstate-edge content changes (conditions/assignments) never create
-        # or destroy a conditional, so reacting to them only re-scanned the SDFG for no new work.
-        return bool(modified & ppl.Modifies.States)
+        # guard newly trivial -- or when a value was propagated into a condition or a loop range.
+        # Interstate-edge content changes (conditions/assignments) never create or destroy a conditional,
+        # so reacting to them only re-scanned the SDFG for no new work.
+        return bool(modified & (ppl.Modifies.States | ppl.Modifies.RegionCode))
 
     def depends_on(self):
         return []
@@ -410,5 +471,5 @@ class LiftTrivialIf(ppl.Pass):
         # Refresh the global CFG-list index once, only when regions actually changed. Parent references
         # were already repaired incrementally per splice (scoped to the moved subtree) -- no whole-SDFG
         # walk, and nothing to do when the pass removed nothing.
-        sdfg.reset_cfg_list()
+        sdfg.invalidate_cfg_list()
         return {"lifted_conditionals": rmed_count}

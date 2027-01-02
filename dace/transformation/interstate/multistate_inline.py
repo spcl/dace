@@ -169,11 +169,6 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                 if isinstance(node, nodes.CodeNode):
                     node.environments |= nsdfg_node.environments
 
-        # Symbols
-        outer_symbols = {str(k): v for k, v in sdfg.symbols.items()}
-        for ise in sdfg.all_interstate_edges():
-            outer_symbols.update(ise.data.new_symbols(sdfg, outer_symbols))
-
         # Isolate the nested SDFG in a separate state.
         predecessor_state, nsdfg_state, successor_state = helpers.isolate_nested_sdfg(
             state=outer_state, nsdfg_node=nsdfg_node
@@ -217,13 +212,34 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         #######################################################
         # Collect and modify interstate edges as necessary
 
-        outer_assignments = set()
-        for e in sdfg.all_interstate_edges():
-            outer_assignments |= e.data.assignments.keys()
-        for b in sdfg.all_control_flow_blocks():
+        # All names that are taken in the parent are collected at once, as it can be large and has many nested SDFGs
+        outer_assignments: set[str] = set()
+        outer_loop_variables: set[str] = set()
+        outer_connectors: set[str] = set()
+        outer_labels: set[str] = set()
+        for region in sdfg.all_control_flow_regions():
+            for e in region.edges():
+                outer_assignments |= e.data.assignments.keys()
             # Skips the empty loop variable of a while loop
-            if isinstance(b, LoopRegion) and b.loop_variable:
-                outer_assignments.add(b.loop_variable)
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                outer_loop_variables.add(region.loop_variable)
+            for block in region.nodes():
+                outer_labels.add(block.label)
+                if not isinstance(block, SDFGState):
+                    continue
+                for node in block.nodes():
+                    if isinstance(node, nodes.NestedSDFG):
+                        if node.sdfg is None:  # External, and not loaded
+                            continue
+                        outer_labels |= {b.label for b in node.sdfg.all_control_flow_blocks(recursive=True)}
+                    elif isinstance(node, nodes.CodeNode) and not isinstance(node, nodes.LibraryNode):
+                        outer_connectors.update(node.in_connectors, node.out_connectors)
+
+        # Only the names of assigned symbols matter, so their types are not inferred
+        outer_symbols = {str(k): v for k, v in sdfg.symbols.items()}
+        for name in outer_assignments:
+            outer_symbols.setdefault(name, None)
+        outer_assignments |= outer_loop_variables
 
         # Outer loop variables are taken names, declared as symbols or not
         allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
@@ -253,8 +269,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # All transients become transients of the parent (if data already
         # exists, find new name)
         # New data names avoid the connector names of the code nodes of the parent and the nested SDFG
-        taken = set(sdfg.arrays) | set(outer_symbols) | set(sdfg.constants)
-        for block in itertools.chain(sdfg.states(), nsdfg.states()):
+        taken = set(sdfg.arrays) | set(outer_symbols) | set(sdfg.constants) | outer_connectors
+        for block in nsdfg.states():
             for node in block.nodes():
                 if isinstance(node, nodes.CodeNode) and not isinstance(node, (nodes.NestedSDFG, nodes.LibraryNode)):
                     taken.update(node.in_connectors, node.out_connectors)
@@ -298,7 +314,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         symbolic.safe_replace(repldict, lambda m: replace_datadesc_names(nsdfg, m), value_as_string=True)
 
         # Make unique names for all control-flow blocks
-        node_names = {cfr.label for cfr in sdfg.all_control_flow_blocks(recursive=True)}
+        node_names = outer_labels
         for node in nsdfg.all_control_flow_blocks(recursive=True):
             if node.label in node_names:
                 node_name = utils.find_new_name(node.label, node_names)
@@ -348,6 +364,6 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # Remove nested SDFG and state
         outer_state.parent_graph.remove_node(nsdfg_state)
 
-        sdfg.reset_cfg_list()
+        sdfg.invalidate_cfg_list()
 
         return nsdfg.nodes()

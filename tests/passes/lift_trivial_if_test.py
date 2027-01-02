@@ -484,6 +484,35 @@ def test_trivial_cond_check_is_cached():
     assert _trivial_cond_check_cached("1 == 1", False) is False
 
 
+@pytest.mark.parametrize(
+    "condition, constant",
+    [
+        ("(a < b) and (a >= c)", None),
+        ("not (flag or (n == 0))", None),
+        ("x > 1e-14", None),
+        # Symbols that occur more than once, and are not independent
+        ("(a < b) or (a >= b)", True),
+        ("(a < 0) and (0 <= a)", False),
+        ("a - a == 0", True),
+        # Parts without symbols
+        ("(1 == 2) and (a > b)", False),
+        ("(1 == 1) or flag", True),
+    ],
+)
+def test_conditions_that_depend_on_symbols(condition, constant):
+    """Conditions that cannot be constant are not evaluated, but no constant condition may be missed."""
+    from dace.transformation.passes import lift_trivial_if
+
+    if constant is not None:
+        assert not lift_trivial_if._depends_on_symbols(condition)
+        return
+    assert lift_trivial_if._depends_on_symbols(condition)
+    # Also gives the same result as evaluating the condition
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(lift_trivial_if, "_depends_on_symbols", lambda _: False)
+        assert lift_trivial_if._constant_condition.__wrapped__(condition) is None
+
+
 def test_should_reapply_only_on_block_count_change():
     """The pass re-runs only when the number of control-flow blocks changed (a conditional added or
     removed, or a loop peel shifting an enclosing range), not when interstate-edge contents change --
@@ -517,4 +546,6 @@ if __name__ == "__main__":
     test_simplify_pipeline_includes_lift_trivial_if()
     test_trivial_if_with_nested_sdfg_reparents_correctly()
     test_trivial_cond_check_is_cached()
+    test_conditions_that_depend_on_symbols("(a < b) and (a >= c)", None)
+    test_conditions_that_depend_on_symbols("(a < b) or (a >= b)", True)
     test_should_reapply_only_on_block_count_change()

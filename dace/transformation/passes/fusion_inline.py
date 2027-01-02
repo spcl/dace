@@ -34,10 +34,11 @@ class FuseStates(ppl.Pass):
     )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & (ppl.Modifies.States | ppl.Modifies.InterstateEdges)
+        # Which states can be fused depends on their contents
+        return modified & ~ppl.Modifies.Symbols
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.States
+        return ppl.Modifies.States | ppl.Modifies.InterstateEdges | ppl.Modifies.AccessNodes | ppl.Modifies.Memlets
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """
@@ -78,10 +79,12 @@ class InlineSDFGs(ppl.Pass):
     )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & (ppl.Modifies.NestedSDFGs | ppl.Modifies.States)
+        # Which SDFGs can be inlined depends on their contents
+        return modified != ppl.Modifies.Nothing
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.States | ppl.Modifies.NestedSDFGs
+        # The contents of the nested SDFG are added to its parent
+        return ppl.Modifies.Everything
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """
@@ -138,10 +141,10 @@ class InlineControlFlowRegions(ppl.Pass):
     )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & (ppl.Modifies.NestedSDFGs | ppl.Modifies.States)
+        return modified & ppl.Modifies.States
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.States | ppl.Modifies.NestedSDFGs
+        return ppl.Modifies.CFG
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """
@@ -173,7 +176,7 @@ class InlineControlFlowRegions(ppl.Pass):
             inlined += inlined_in_iteration
 
         if inlined:
-            sdfg.reset_cfg_list()
+            sdfg.invalidate_cfg_list()
             return inlined
         return None
 

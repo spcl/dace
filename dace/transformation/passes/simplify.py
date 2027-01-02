@@ -45,7 +45,6 @@ SIMPLIFY_PASSES = [
 
 _recursive_passes = [
     ScalarToSymbolPromotion,
-    DeadDataflowElimination,
     DeadStateElimination,
     ArrayElimination,
     ConsolidateEdges,
@@ -139,7 +138,7 @@ class SimplifyPass(ppl.FixedPointPipeline):
         else:
             ret = p.apply_pass(sdfg, state)
         if ret is not None:
-            sdfg.reset_cfg_list()
+            sdfg.invalidate_cfg_list()
 
         if self.verbose:
             if ret is not None:
@@ -160,6 +159,18 @@ class SimplifyPass(ppl.FixedPointPipeline):
         if ret is not None and self.validate_all:
             sdfg.validate()
         return ret
+
+    def subpass_modified_elements(self, p: ppl.Pass, pass_retval: Any) -> ppl.Modifies:
+        if type(p) not in _recursive_passes:
+            return super().subpass_modified_elements(p, pass_retval)
+        result = ppl.Modifies.Nothing
+        for subret in pass_retval.values():
+            result |= p.modified_elements(subret)
+        return result
+
+    def modified_elements(self, pass_retval: Any) -> ppl.Modifies:
+        # Inter-state edges are split at the end
+        return super().modified_elements(pass_retval) | ppl.Modifies.States | ppl.Modifies.InterstateEdges
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         result = super().apply_pass(sdfg, pipeline_results)

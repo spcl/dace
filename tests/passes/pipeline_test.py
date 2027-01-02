@@ -4,7 +4,9 @@ import pytest
 
 import dace
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow import MapCollapse, MapFusionVertical
 from dace.transformation.passes.analysis import FindSingleUseData, SymbolAccessSets, SymbolWriteScopes
+from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 
 @dace.program
@@ -196,6 +198,81 @@ def test_pipeline_does_not_export_contained_dependencies():
     assert inner.depends_on() == []
 
 
+class _Countdown(_RecordingPass):
+    """Modifies memlets a number of times."""
+
+    def __init__(self, times: int):
+        super().__init__()
+        self.times = times
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Memlets | ppl.Modifies.Symbols
+
+    def modified_elements(self, pass_retval) -> ppl.Modifies:
+        return ppl.Modifies.Memlets
+
+    def apply_pass(self, sdfg, _):
+        self.log.append(type(self).__name__)
+        self.times -= 1
+        return 1 if self.times >= 0 else None
+
+
+class _MemletAnalysis(_RecordingPass):
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nothing
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Memlets)
+
+
+class _SymbolUser(_RecordingPass):
+    def depends_on(self):
+        return [_MemletAnalysis]
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Symbols)
+
+    def apply_pass(self, sdfg, _):
+        self.log.append(type(self).__name__)
+
+
+class _MemletUser(_SymbolUser):
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Memlets)
+
+
+def test_fixed_point_skips_unaffected_passes():
+    """Later rounds only apply passes that modified the SDFG, or that are affected by what was modified."""
+    _RecordingPass.log.clear()
+    pipeline = ppl.FixedPointPipeline([_Countdown(2), _SymbolUser(), _MemletUser()])
+    assert pipeline.apply_pass(empty.to_sdfg(), {}) == {"_Countdown": 1}
+    first = ["_Countdown", "_MemletAnalysis", "_SymbolUser", "_MemletUser"]
+    assert _RecordingPass.log == [*first, "_Countdown", "_MemletAnalysis", "_MemletUser", "_Countdown"]
+    assert pipeline.modified_elements(None) == ppl.Modifies.Memlets
+
+    # The SDFG may have been modified in between, so every pass is applied again
+    _RecordingPass.log.clear()
+    assert pipeline.apply_pass(empty.to_sdfg(), {}) is None
+    assert _RecordingPass.log == first
+    assert pipeline.modified_elements(None) == ppl.Modifies.Nothing
+
+
+def test_pattern_matching_modified_elements():
+    """Only transformations that were applied count as modifications."""
+
+    class Descriptors(MapFusionVertical):
+        def modifies(self) -> ppl.Modifies:
+            return ppl.Modifies.Descriptors
+
+    class Scopes(MapCollapse):
+        def modifies(self) -> ppl.Modifies:
+            return ppl.Modifies.Scopes
+
+    pass_ = PatternMatchAndApplyRepeated([Descriptors(), Scopes()])
+    assert pass_.modifies() == ppl.Modifies.Descriptors | ppl.Modifies.Scopes
+    assert pass_.modified_elements({"Scopes": [None]}) == ppl.Modifies.Scopes
+
+
 @pytest.mark.parametrize(
     "analysis, relevant, irrelevant",
     [
@@ -219,4 +296,6 @@ if __name__ == "__main__":
     test_pipeline_dependency_order()
     test_pipeline_pass_order_override()
     test_pipeline_does_not_export_contained_dependencies()
+    test_fixed_point_skips_unaffected_passes()
+    test_pattern_matching_modified_elements()
     test_analysis_reapplication(FindSingleUseData, ppl.Modifies.AccessNodes, ppl.Modifies.Memlets)

@@ -27,8 +27,14 @@ class OptionalArrayInference(ppl.Pass):
         return ppl.Modifies.Descriptors
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If connectivity or any edges were changed, some new descriptors may be marked as optional
-        return modified & (ppl.Modifies.States)
+        # Arrays that are accessed unconditionally are not optional
+        return modified & (
+            ppl.Modifies.States
+            | ppl.Modifies.AccessNodes
+            | ppl.Modifies.NestedSDFGs
+            | ppl.Modifies.Memlets
+            | ppl.Modifies.Descriptors
+        )
 
     def apply_pass(self, sdfg: SDFG, _, parent_arrays: dict[str, bool] | None = None) -> set[tuple[int, str]] | None:
         """

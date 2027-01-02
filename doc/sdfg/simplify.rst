@@ -11,7 +11,8 @@ worrying about making dataflow explicit.
 The simplify pipeline is located in the :class:`~dace.transformation.passes.simplify.SimplifyPass` class. Internally, it
 is a fixed-point pipeline (:class:`~dace.transformation.pass_pipeline.FixedPointPipeline`), which means that it will run
 in a loop until no more transformations are performed on the input SDFG. This is guaranteed to happen, as no simplify
-pass adds any new elements to the graph, only removes them.
+pass adds any new elements to the graph, only removes them. After the first round, only passes that are affected by what the
+others modified are applied again (see :ref:`pass_pipeline`).
 
 By default, simplify runs automatically for every input program. It can also be triggered by the SDFG API, using
 ``sdfg.simplify()``. Below we discuss how to modify this behavior, gain more insights into the simplification process,

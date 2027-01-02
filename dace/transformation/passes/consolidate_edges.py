@@ -18,10 +18,10 @@ class ConsolidateEdges(ppl.Pass):
     CATEGORY: str = "Simplification"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Memlets
+        return ppl.Modifies.Memlets | ppl.Modifies.Scopes
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return (modified & ppl.Modifies.AccessNodes) or (modified & ppl.Modifies.Memlets)
+        return modified & (ppl.Modifies.Nodes | ppl.Modifies.Memlets)
 
     def apply_pass(self, sdfg: SDFG, _) -> int | None:
         """

@@ -471,12 +471,9 @@ class RedundantArray(pm.SingleStateTransformation):
             return True
 
         # Find occurrences in this and other states
-        occurrences = [n for n in sdfg.data_nodes() if n.data == in_array.data]
-        occurrences.extend(
-            isedge for isedge in sdfg.all_interstate_edges() if in_array.data in isedge.data.free_symbols
-        )
-
-        if len(occurrences) > 1:
+        if any(node is not in_array and node.data == in_array.data for node in sdfg.data_nodes()):
+            return False
+        if any(in_array.data in isedge.data.free_symbols for isedge in sdfg.all_interstate_edges()):
             return False
 
         # 2. Iterate over the e2 edges
@@ -1024,12 +1021,9 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             return False
 
         # Find occurrences in this and other states
-        occurrences = [n for n in sdfg.data_nodes() if n.data == out_array.data]
-        occurrences.extend(
-            isedge for isedge in sdfg.all_interstate_edges() if out_array.data in isedge.data.free_symbols
-        )
-
-        if len(occurrences) > 1:
+        if any(node is not out_array and node.data == out_array.data for node in sdfg.data_nodes()):
+            return False
+        if any(out_array.data in isedge.data.free_symbols for isedge in sdfg.all_interstate_edges()):
             return False
 
         # Check whether the data copied from the first datanode cover
@@ -1257,19 +1251,25 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             graph.remove_node(in_array)
 
 
-def _connector_describes_view(connector_desc: data.Data, view_desc: data.Data, viewed_desc: data.Data) -> bool:
+def _connector_describes_view(
+    node: nodes.NestedSDFG, connector: str, view_desc: data.Data, viewed_desc: data.Data
+) -> bool:
     """
     Checks whether a nested SDFG connector describes a view but not the container behind it.
 
     Removing the view moves the connector onto the viewed container without moving the memlets
     inside, which are written in the view's coordinates.
 
-    :param connector_desc: The descriptor of the connector inside the nested SDFG.
+    :param node: The nested SDFG node.
+    :param connector: The name of the connector.
     :param view_desc: The descriptor of the view.
     :param viewed_desc: The descriptor of the container it views.
     :return: True if removing the view would leave the connector describing the wrong container.
     """
-    return connector_desc.is_equivalent(view_desc) and not connector_desc.is_equivalent(viewed_desc)
+    connector_desc = node.sdfg.arrays[connector]  # Written in the symbols of the nested SDFG
+    return connector_desc.is_equivalent(
+        view_desc, symbol_mapping=node.symbol_mapping
+    ) and not connector_desc.is_equivalent(viewed_desc, symbol_mapping=node.symbol_mapping)
 
 
 def _view_carries_a_connector(
@@ -1296,7 +1296,7 @@ def _view_carries_a_connector(
             connector = leaf.src_conn if from_source else leaf.dst_conn
             if not isinstance(node, nodes.NestedSDFG) or connector not in node.sdfg.arrays:
                 continue
-            if _connector_describes_view(node.sdfg.arrays[connector], view_desc, viewed_desc):
+            if _connector_describes_view(node, connector, view_desc, viewed_desc):
                 return True
     return False
 
@@ -1590,7 +1590,7 @@ class RedundantReadSlice(pm.SingleStateTransformation):
                             ndesc = sink_node.sdfg.arrays[sink_conn]
                             if ndesc.strides != out_desc.strides or ndesc.dtype != out_desc.dtype:
                                 return False
-                            if _connector_describes_view(ndesc, out_desc, in_desc):
+                            if _connector_describes_view(sink_node, sink_conn, out_desc, in_desc):
                                 return False
 
         return True
@@ -1744,7 +1744,7 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
                             ndesc = source_node.sdfg.arrays[source_conn]
                             if ndesc.strides != in_desc.strides or ndesc.dtype != in_desc.dtype:
                                 return False
-                            if _connector_describes_view(ndesc, in_desc, out_desc):
+                            if _connector_describes_view(source_node, source_conn, in_desc, out_desc):
                                 return False
 
         return True
@@ -1894,7 +1894,7 @@ class RemoveSliceView(pm.SingleStateTransformation):
                             ndesc = sink_node.sdfg.arrays[sink_conn]
                             if ndesc.strides != desc.strides or ndesc.dtype != desc.dtype:
                                 return False
-                            if _connector_describes_view(ndesc, desc, viewed.desc(sdfg)):
+                            if _connector_describes_view(sink_node, sink_conn, desc, viewed.desc(sdfg)):
                                 return False
 
         ########################################################

@@ -748,6 +748,12 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def out_degree(self, node):
         return self._nx.out_degree(node)
 
+    def source_nodes(self) -> list[NodeT]:
+        return [node for node, (in_edges, _) in self._nodes.items() if not in_edges]
+
+    def sink_nodes(self) -> list[NodeT]:
+        return [node for node, (_, out_edges) in self._nodes.items() if not out_edges]
+
     def number_of_nodes(self):
         return len(self._nodes)
 

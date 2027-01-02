@@ -369,8 +369,9 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             )
 
         assert pure_outputs == set(graph.out_edges(first_map_exit))
+        consolidated = False
         if len(pure_outputs) != 0:
-            mfhelper.relocate_nodes(
+            consolidated |= mfhelper.relocate_nodes(
                 from_node=first_map_exit,
                 to_node=second_map_exit,
                 state=graph,
@@ -385,7 +386,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         #  exit of the first Map (which we have essentially handled above). Now
         #  we must handle the input of the second Map (that has no connection to the
         #  first Map) to the input of the first Map.
-        mfhelper.relocate_nodes(
+        consolidated |= mfhelper.relocate_nodes(
             from_node=second_map_entry,
             to_node=first_map_entry,
             state=graph,
@@ -413,7 +414,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         #  of that might have expanded, thus we have to propagate them. However,
         #  in case we never consolidated, i.e., all edges were preserved, then we
         #  can skip that step.
-        if not self.never_consolidate_edges:
+        if consolidated:
             propagation.propagate_memlets_map_scope(sdfg, graph, first_map_entry)
 
     def partition_first_outputs(

@@ -2,7 +2,7 @@
 import itertools
 import warnings
 from collections.abc import Sequence
-from functools import reduce
+from functools import lru_cache, reduce
 
 import sympy as sp
 
@@ -11,12 +11,30 @@ from dace import symbolic
 from dace.config import Config
 
 
+@lru_cache(maxsize=8192)
+def _with_nonnegative_symbols(expr: sp.Basic) -> sp.Basic:
+    # TODO: Fix in symbol definition, not here
+    return expr.subs((sym, sp.Symbol(sym.name, nonnegative=True)) for sym in list(expr.free_symbols))
+
+
 def nng(expr):
     # When dealing with set sizes, assume symbols are non-negative
+    if isinstance(expr, sp.Integer):
+        return expr
+    if isinstance(expr, sp.Basic):
+        return _with_nonnegative_symbols(expr)
     if hasattr(expr, "free_symbols"):
-        # TODO: Fix in symbol definition, not here
         return expr.subs((sym, sp.Symbol(sym.name, nonnegative=True)) for sym in list(expr.free_symbols))
     return expr
+
+
+def _at_most(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool | None:
+    """Whether ``a <= b``, or None if the comparison is not one of equal expressions or integers."""
+    if a is b:
+        return True
+    if isinstance(a, sp.Integer) and isinstance(b, sp.Integer):
+        return a.p <= b.p
+    return None
 
 
 def bounding_box_cover_exact(subset_a, subset_b, approximation=False) -> bool:
@@ -48,6 +66,17 @@ def bounding_box_cover_exact(subset_a, subset_b, approximation=False) -> bool:
             f" test covering a bounding box of dimensionality {len(min_elements_b)}."
         )
 
+    # Compare integers and equal expressions first, which decides most cases
+    unknown = []
+    for rb, re, orb, ore in zip(min_elements_a, max_elements_a, min_elements_b, max_elements_b):
+        lower, upper = _at_most(rb, orb), _at_most(ore, re)
+        if lower is False or upper is False:
+            return False
+        if not lower or not upper:
+            unknown.append((rb, re, orb, ore))
+    if not unknown:
+        return True
+
     # NOTE: The original implementation always called ``nng()``. However, it was decided that
     #   this is an error and the call was removed in PR#2093.
     simplify = lambda expr: symbolic.simplify_ext(expr)
@@ -58,7 +87,7 @@ def bounding_box_cover_exact(subset_a, subset_b, approximation=False) -> bool:
     for simp_fun in [no_simplify, simplify]:
         if all(
             (simp_fun(rb) <= simp_fun(orb)) == True and (simp_fun(re) >= simp_fun(ore)) == True
-            for rb, re, orb, ore in zip(min_elements_a, max_elements_a, min_elements_b, max_elements_b)
+            for rb, re, orb, ore in unknown
         ):
             return True
     return False
@@ -109,8 +138,12 @@ def bounding_box_symbolic_positive(subset_a, subset_b, approximation=False) -> b
         # NOTE: We have to use the ``== True`` test because of SymPy's behaviour. Otherwise we would
         #   get an expression resulting in a ``TypeError``.
 
+        lower, upper = _at_most(rb, orb), _at_most(ore, re)
+        if lower is False or upper is False:
+            return False
+
         # lower bound: first check whether symbolic positive condition applies
-        if not (len(rb.free_symbols) == 0 and len(orb.free_symbols) == 1):
+        if not lower and not (len(rb.free_symbols) == 0 and len(orb.free_symbols) == 1):
             rb, orb = nng(rb), nng(orb)
             for simp_fun in [no_simplify, simplify]:
                 simp_rb, simp_orb = simp_fun(rb), simp_fun(orb)
@@ -124,7 +157,7 @@ def bounding_box_symbolic_positive(subset_a, subset_b, approximation=False) -> b
                 return False
 
         # upper bound: first check whether symbolic positive condition applies
-        if not (len(re.free_symbols) == 1 and len(ore.free_symbols) == 0):
+        if not upper and not (len(re.free_symbols) == 1 and len(ore.free_symbols) == 0):
             re, ore = nng(re), nng(ore)
             for simp_fun in [no_simplify, simplify]:
                 simp_re, simp_ore = simp_fun(re), simp_fun(ore)
@@ -266,6 +299,10 @@ class Subset:
                  ``data_dims()``, may be larger than ``dims()``).
         """
         raise NotImplementedError
+
+    def substitutable_names(self) -> set[str]:
+        """Returns the names of symbols, functions, and containers in this subset, which ``replace`` may replace."""
+        raise NotImplementedError(f'substitutable_names not implemented by "{type(self).__name__}"')
 
     @property
     def free_symbols(self) -> set[str]:
@@ -659,7 +696,7 @@ class Range(Subset):
                 elif type(d) is int or isinstance(d, sp.Number):
                     continue
                 else:
-                    result.update(symbolic.symlist(d).keys())
+                    result.update(symbolic.free_symbol_names(d))
         return result
 
     def get_free_symbols_by_indices(self, indices: list[int]) -> set[str]:
@@ -1020,6 +1057,15 @@ class Range(Subset):
     def string_list(self):
         return Range.ndslice_to_string_list(self.ranges, self.tile_sizes)
 
+    def substitutable_names(self) -> set[str]:
+        """Returns the names of symbols, functions, and containers in this subset, which ``replace`` may replace."""
+        result: set[str] = set()
+        for (begin, end, step), tile in zip(self.ranges, self.tile_sizes):
+            for expression in (begin, end, step, tile):
+                if symbolic.issymbolic(expression):
+                    result |= symbolic.substitutable_names(expression)
+        return result
+
     def replace(self, repl_dict):
         keys_by_name = symbolic.keys_by_free_name(repl_dict)
         for i, ((rb, re, rs), ts) in enumerate(zip(self.ranges, self.tile_sizes)):
@@ -1043,8 +1089,11 @@ class Range(Subset):
 
             # Since conditions can be indeterminate, we check them separately
             # for being False, then make a check that may raise a TypeError
-            cond1 = rng[0] <= orng[1]
-            cond2 = orng[0] <= rng[1]
+            cond1, cond2 = _at_most(rng[0], orng[1]), _at_most(orng[0], rng[1])
+            if cond1 is None:
+                cond1 = rng[0] <= orng[1]
+            if cond2 is None:
+                cond2 = orng[0] <= rng[1]
             # NOTE: We have to use the "==" operator because of SymPy returning
             #       a special boolean type!
             try:
@@ -1171,6 +1220,10 @@ class SubsetUnion(Subset):
         for subset in self.subset_list:
             result |= subset.free_symbols
         return result
+
+    def substitutable_names(self) -> set[str]:
+        """Returns the names of symbols, functions, and containers in this subset, which ``replace`` may replace."""
+        return set().union(*(subset.substitutable_names() for subset in self.subset_list))
 
     def replace(self, repl_dict):
         for subset in self.subset_list:

@@ -48,8 +48,8 @@ class StateReachability(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If anything was modified, reapply
-        return modified & ppl.Modifies.CFG
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (ppl.Modifies.CFG | ppl.Modifies.NestedSDFGs)
 
     def depends_on(self):
         return [ControlFlowBlockReachability]
@@ -93,7 +93,8 @@ class ControlFlowBlockReachability(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.CFG
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (ppl.Modifies.CFG | ppl.Modifies.NestedSDFGs)
 
     def apply_pass(self, top_sdfg: SDFG, _) -> dict[int, dict[ControlFlowBlock, set[ControlFlowBlock]]]:
         """
@@ -433,6 +434,73 @@ class SymbolAccessSets(ppl.ControlFlowRegionPass):
         return result
 
 
+def is_read(state: SDFGState, node: nd.AccessNode) -> bool:
+    """Whether data leaves an access node. Empty memlets only define an order, or mark the end of a scope."""
+    return any(not e.data.is_empty() for e in state.out_edges(node))
+
+
+def region_code_readset(region: AbstractControlFlowRegion, arrays: OrderedSet[str]) -> set[str]:
+    """The data that the conditions and ranges of a region read, without the blocks in the region."""
+    exprs: set[str] = set()
+    if isinstance(region, LoopRegion):
+        exprs.add(region.loop_condition.as_string)
+        update_stmt = loop_analysis.get_update_assignment(region)
+        init_stmt = loop_analysis.get_init_assignment(region)
+        if update_stmt:
+            exprs.add(update_stmt)
+        if init_stmt:
+            exprs.add(init_stmt)
+    elif isinstance(region, ConditionalBlock):
+        exprs.update(cond.as_string for cond, _ in region.branches if cond is not None)
+
+    readset = set()
+    for expr in exprs:
+        readset |= (symbolic.free_symbols_and_functions(expr) | symbolic.arrays(expr)) & arrays
+    return readset
+
+
+@properties.make_properties
+class FindDataReaders(ppl.Pass):
+    """
+    For each data descriptor, finds the control flow blocks that read it. As opposed to ``AccessSets``, a region only
+    counts as a reader if its own conditions or ranges read the data, and not if a block in the region does. Therefore,
+    a pass that removes reads can update the results by removing single blocks.
+    """
+
+    CATEGORY: str = "Analysis"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nothing
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.CFG | ppl.Modifies.Descriptors
+        )
+
+    def apply_pass(self, top_sdfg: SDFG, _) -> dict[SDFG, dict[str, OrderedSet[ControlFlowBlock]]]:
+        """
+        :return: For each SDFG, a dictionary mapping data descriptor names to the blocks that read them. Both ends of
+                 an inter-state edge read the data that the edge reads.
+        """
+        top_result: dict[SDFG, dict[str, OrderedSet[ControlFlowBlock]]] = {}
+        for sdfg in top_sdfg.all_sdfgs_recursive():
+            result: dict[str, OrderedSet[ControlFlowBlock]] = defaultdict(OrderedSet)
+            arrays: OrderedSet[str] = OrderedSet(sdfg.arrays.keys())
+            for block in sdfg.all_control_flow_blocks():
+                if isinstance(block, SDFGState):
+                    for anode in block.data_nodes():
+                        if is_read(block, anode):
+                            result[anode.data].add(block)
+                elif isinstance(block, AbstractControlFlowRegion):
+                    for name in region_code_readset(block, arrays):
+                        result[name].add(block)
+            for e in sdfg.all_interstate_edges():
+                for name in e.data.free_symbols & sdfg.arrays.keys():
+                    result[name].update((e.src, e.dst))
+            top_result[sdfg] = result
+        return top_result
+
+
 @properties.make_properties
 class AccessSets(ppl.Pass):
     """
@@ -445,21 +513,10 @@ class AccessSets(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If access nodes were modified, reapply
-        return modified & ppl.Modifies.AccessNodes
-
-    def _get_loop_region_readset(self, loop: LoopRegion, arrays: OrderedSet[str]) -> OrderedSet[str]:
-        readset = set()
-        exprs = {loop.loop_condition.as_string}
-        update_stmt = loop_analysis.get_update_assignment(loop)
-        init_stmt = loop_analysis.get_init_assignment(loop)
-        if update_stmt:
-            exprs.add(update_stmt)
-        if init_stmt:
-            exprs.add(init_stmt)
-        for expr in exprs:
-            readset |= (symbolic.free_symbols_and_functions(expr) | symbolic.arrays(expr)) & arrays
-        return readset
+        # Regions and inter-state edges also read data
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.CFG | ppl.Modifies.Descriptors
+        )
 
     def apply_pass(self, top_sdfg: SDFG, _) -> dict[ControlFlowBlock, tuple[OrderedSet[str], OrderedSet[str]]]:
         """
@@ -474,24 +531,16 @@ class AccessSets(ppl.Pass):
                     for anode in block.data_nodes():
                         if block.in_degree(anode) > 0:
                             writeset.add(anode.data)
-                        if block.out_degree(anode) > 0:
+                        if is_read(block, anode):
                             readset.add(anode.data)
                 elif isinstance(block, AbstractControlFlowRegion):
                     for state in block.states():
                         for anode in state.data_nodes():
                             if state.in_degree(anode) > 0:
                                 writeset.add(anode.data)
-                            if state.out_degree(anode) > 0:
+                            if is_read(state, anode):
                                 readset.add(anode.data)
-                    if isinstance(block, LoopRegion):
-                        readset |= self._get_loop_region_readset(block, arrays)
-                    elif isinstance(block, ConditionalBlock):
-                        for cond, _ in block.branches:
-                            if cond is not None:
-                                readset |= (
-                                    symbolic.free_symbols_and_functions(cond.as_string)
-                                    | symbolic.arrays(cond.as_string)
-                                ) & arrays
+                    readset |= region_code_readset(block, arrays)
 
                 result[block] = (readset, writeset)
 
@@ -517,8 +566,10 @@ class FindAccessStates(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If anything was modified, reapply
-        return modified & ppl.Modifies.AccessNodes
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.CFG | ppl.Modifies.NestedSDFGs | ppl.Modifies.Descriptors
+        )
 
     def apply_pass(self, top_sdfg: SDFG, _) -> dict[int, dict[str, OrderedSet[SDFGState]]]:
         """
@@ -628,7 +679,10 @@ class FindAccessNodes(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.AccessNodes
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.States | ppl.Modifies.NestedSDFGs
+        )
 
     def apply_pass(
         self, top_sdfg: SDFG, _
@@ -776,8 +830,14 @@ class ScalarWriteShadowScopes(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If anything was modified, reapply
-        return modified & ppl.Modifies.States
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (
+            ppl.Modifies.AccessNodes
+            | ppl.Modifies.Memlets
+            | ppl.Modifies.CFG
+            | ppl.Modifies.NestedSDFGs
+            | ppl.Modifies.Descriptors
+        )
 
     def depends_on(self):
         return [AccessSets, FindAccessNodes, ControlFlowBlockReachability]
@@ -1041,7 +1101,10 @@ class AccessRanges(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.Memlets
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.States | ppl.Modifies.NestedSDFGs
+        )
 
     def apply_pass(self, top_sdfg: SDFG, _) -> dict[int, dict[str, OrderedSet[Memlet]]]:
         """
@@ -1086,7 +1149,8 @@ class FindReferenceSources(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.Memlets
+        # The results use the IDs of control flow regions, which change with the number of regions and nested SDFGs
+        return modified & (ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.States | ppl.Modifies.Descriptors)
 
     def apply_pass(self, top_sdfg: SDFG, _) -> dict[int, dict[str, OrderedSet[Memlet | nd.CodeNode]]]:
         """
@@ -1390,8 +1454,7 @@ class ConditionUniqueWrites(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If anything was modified, reapply
-        return modified & ppl.Modifies.CFG
+        return modified & (ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.CFG)
 
     def depends_on(self):
         return []

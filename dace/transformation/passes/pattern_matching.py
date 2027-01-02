@@ -123,6 +123,14 @@ class PatternMatchAndApply(ppl.Pass):
             result |= p.modifies()
         return result
 
+    def modified_elements(self, pass_retval: dict[str, list[Any]]) -> ppl.Modifies:
+        # Only transformations that were applied modified the SDFG
+        result = ppl.Modifies.Nothing
+        for p in self.transformations:
+            if pass_retval.get(type(p).__name__):
+                result |= p.modifies()
+        return result
+
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return any(p.should_reapply(modified) for p in self.transformations)
 
@@ -169,13 +177,21 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
     """
     A fixed-point pipeline that applies a list of pattern-matching transformations in repeated succession until no
     more transformations match. The order in which the transformations are applied is configurable (through
-    ``order_by_transformation``).
+    ``order_by_transformation`` or ``order_by_state``).
     """
 
     CATEGORY: str = "Helper"
 
     order_by_transformation = properties.Property(
         dtype=bool, default=False, category="Parameters", desc="Whether or not to order by transformation."
+    )
+    order_by_state = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Parameters",
+        desc="Apply the transformations to one state until none match before continuing with the next state, instead of "
+        "searching the entire SDFG again after each application. Requires single-state transformations that do not "
+        "remove states.",
     )
 
     def __init__(
@@ -188,9 +204,15 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
         print_report: bool | None = None,
         progress: bool | None = None,
         order_by_transformation: bool = False,
+        order_by_state: bool = False,
     ) -> None:
         super().__init__(transformations, permissive, validate, validate_all, states, print_report, progress)
+        if order_by_state and order_by_transformation:
+            raise ValueError("Cannot order by both state and transformation")
+        if order_by_state and not all(isinstance(each, xf.SingleStateTransformation) for each in self.transformations):
+            raise ValueError("Only single-state transformations can be ordered by state")
         self.order_by_transformation = order_by_transformation
+        self.order_by_state = order_by_state
 
     # Helper function for applying and validating a transformation
     def _apply_and_validate(
@@ -270,6 +292,33 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
 
                 if apply_once:
                     break
+        elif self.order_by_state:
+            applied = True
+            while applied:
+                applied = False
+                for region in list(sdfg.all_control_flow_regions(recursive=True)):
+                    for state in region.nodes():
+                        if not isinstance(state, SDFGState) or (self.states is not None and state not in self.states):
+                            continue
+                        while True:
+                            matched_pattern = next(
+                                match_patterns(
+                                    sdfg,
+                                    permissive=self.permissive,
+                                    patterns=xforms,
+                                    states=[state],
+                                    metadata=self._metadata,
+                                    regions=[region],
+                                ),
+                                None,
+                            )
+                            if matched_pattern is None:
+                                break
+                            self._apply_and_validate(
+                                matched_pattern, sdfg, start, pipeline_results, applied_transformations
+                            )
+                            match = matched_pattern
+                            applied = True
         else:
             applied = True
             while applied:
@@ -587,6 +636,7 @@ def match_patterns(
     metadata: PatternMetadataType | None = None,
     states: list[SDFGState] | None = None,
     options: list[dict[str, Any]] | None = None,
+    regions: Iterable[ControlFlowRegion] | None = None,
 ):
     """Returns a generator of Transformations that match the input SDFG.
     Ordered by SDFG ID.
@@ -601,6 +651,8 @@ def match_patterns(
                    transformations on this list.
     :param options: An optional iterable of transformation parameter
                     dictionaries.
+    :param regions: If given, only searches in these control flow regions, instead of in all regions of the SDFG and its
+                    nested SDFGs.
     :return: A list of PatternTransformation objects that match.
     """
 
@@ -618,17 +670,30 @@ def match_patterns(
         (interstate_transformations, singlestate_transformations) = get_transformation_metadata(patterns, options)
 
     # Collect SDFG and nested SDFGs
-    cfrs = sdfg.all_control_flow_regions(recursive=True)
+    cfrs = regions if regions is not None else sdfg.all_control_flow_regions(recursive=True)
+
+    cyclic_patterns = {
+        id(nxpattern)
+        for _, _, nxpattern, _, _ in interstate_transformations
+        if not nx.is_directed_acyclic_graph(nxpattern)
+    }
 
     # Try to find transformations on each SDFG
     for cfr in cfrs:
         ###################################
         # Match inter-state transformations
-        if len(interstate_transformations) > 0:
+        # A pattern with a cycle, such as a loop, does not match an acyclic graph
+        is_acyclic = len(cyclic_patterns) > 0 and nx.is_directed_acyclic_graph(cfr.nx)
+        possible = [
+            each
+            for each in interstate_transformations
+            if len(each[2]) <= cfr.number_of_nodes() and not (is_acyclic and id(each[2]) in cyclic_patterns)
+        ]
+        if possible:
             # Collapse multigraph into directed graph in order to use VF2
             digraph = collapse_multigraph_to_nx(cfr)
 
-        for xform, expr_idx, nxpattern, matcher, opts in interstate_transformations:
+        for xform, expr_idx, nxpattern, matcher, opts in possible:
             for subgraph in matcher(digraph, nxpattern, node_match, edge_match):
                 match = _try_to_match_transformation(
                     cfr, digraph, subgraph, cfr.sdfg, xform, expr_idx, nxpattern, -1, permissive, opts

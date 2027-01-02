@@ -19,15 +19,25 @@ class ContinueToCondition(ppl.Pass):
     CATEGORY: str = "Simplification"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG
+        # The blocks after a converted statement are replaced by copies, including their contents
+        return ppl.Modifies.Everything
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & ppl.Modifies.CFG
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> Any | None:
-        for node, parent in sdfg.all_nodes_recursive():
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """
+        :return: The number of continue statements that were converted, or None if nothing was changed.
+        """
+        converted = 0
+        for node, _ in sdfg.all_nodes_recursive():
             if self.can_be_applied(node):
                 self.apply(node, sdfg)
+                converted += 1
+        return converted or None
+
+    def report(self, pass_retval: int) -> str:
+        return f"Converted {pass_retval} continue statements to conditions."
 
     def can_be_applied(self, cb: ContinueBlock) -> bool:
         # Must be a continue block...

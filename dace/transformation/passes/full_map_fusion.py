@@ -237,6 +237,8 @@ class FullMapFusion(ppl.Pass):
             permissive=False,
             validate=False,
             validate_all=self.validate_all,
+            # Fusing Maps in one state does not affect the other states, so there is no need to search them again.
+            order_by_state=True,
         )
         result = pazz.apply_pass(sdfg, pipeline_results)
 

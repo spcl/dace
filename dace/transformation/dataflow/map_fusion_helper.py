@@ -239,7 +239,7 @@ def relocate_nodes(
     scope_dict: dict,
     never_consolidate_edges: bool = False,
     consolidate_edges_only_if_not_extending: bool = True,
-) -> None:
+) -> bool:
     """Move the connectors and edges from `from_node` to `to_nodes` node.
 
     This function will only rewire the edges, it does not remove the nodes
@@ -254,8 +254,11 @@ def relocate_nodes(
     :param state: The state in which the operation happens.
     :param sdfg: The SDFG that is modified.
 
-    :note: After the relocation Memlet propagation should be run.
+    :return: Whether edges were consolidated, i.e., an existing connector of `to_node` was reused.
+
+    :note: If edges were consolidated, Memlet propagation should be run after the relocation.
     """
+    consolidated = False
 
     # Now we relocate empty Memlets, from the `from_node` to the `to_node`
     for empty_edge in list(filter(lambda e: e.data.is_empty(), state.out_edges(from_node))):
@@ -307,6 +310,8 @@ def relocate_nodes(
                 consolidate_edges_only_if_not_extending=consolidate_edges_only_if_not_extending,
             )
 
+            consolidated |= conn_was_reused
+
             # Now move the incoming edges of `to_node` to `from_node`. However,
             #  we only move `edge_to_move` if we have a new connector, if we
             #  reuse the connector we will simply remove it.
@@ -348,6 +353,8 @@ def relocate_nodes(
         )
     assert len(from_node.in_connectors) == 0
     assert len(from_node.out_connectors) == 0
+
+    return consolidated
 
 
 def is_node_reachable_from(

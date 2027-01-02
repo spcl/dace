@@ -20,6 +20,7 @@ All transformations extend the ``TransformationBase`` class. There are three bui
 
 import abc
 import copy
+import functools
 import inspect
 import pydoc
 import warnings
@@ -214,11 +215,11 @@ class PatternTransformation(TransformationBase):
         self.cfg_id = cfg_id
         self.state_id = state_id
         if not override:
-            expr = self.expressions()[expr_index]
+            node_ids = self._pattern_node_ids(expr_index)
             for value in subgraph.values():
                 if not isinstance(value, int):
                     raise TypeError("All values of subgraph dictionary must be instances of int.")
-            self._subgraph = {expr.node_id(k): v for k, v in subgraph.items()}
+            self._subgraph = {node_ids[k]: v for k, v in subgraph.items()}
         else:
             self._subgraph = {-1: -1}
         # Serializable subgraph with node IDs as keys
@@ -307,6 +308,18 @@ class PatternTransformation(TransformationBase):
             if isinstance(getattr(cls, k), PatternNode)
             or (k.startswith("_") and isinstance(getattr(cls, k), (nd.Node, SDFGState)))
         }
+
+    @classmethod
+    @functools.lru_cache(maxsize=1024)
+    def _pattern_node_ids(cls, expr_index: int) -> dict["PatternNode", int]:
+        """
+        Returns the ID of each node in a pattern of this transformation. The result is cached, because creating the
+        pattern takes longer than most checks. Subclasses whose patterns can change must override this method.
+
+        :param expr_index: The list index from `PatternTransformation.expressions`.
+        :return: A dictionary mapping between pattern nodes and their IDs in the pattern.
+        """
+        return {node: i for i, node in enumerate(cls.expressions()[expr_index].nodes())}
 
     @classmethod
     def _can_be_applied_and_apply(
@@ -682,11 +695,11 @@ class PatternNode(Generic[T]):
 
         # If an instance is used, we return the matched node
         node_id: int = instance.subgraph[self]
-        state_id: int = instance.state_id
-        t_graph: ControlFlowRegion = instance._sdfg.cfg_list[instance.cfg_id]
-
         if not isinstance(node_id, int):  # Node ID is already an object
             return node_id
+
+        state_id: int = instance.state_id
+        t_graph: ControlFlowRegion = instance._sdfg.cfg_list[instance.cfg_id]
 
         # Inter-state transformation
         if state_id == -1:
@@ -726,6 +739,11 @@ class ExpandTransformation(PatternTransformation):
     @classmethod
     def expressions(clc):
         return [sdutil.node_path_graph(clc._match_node)]
+
+    @classmethod
+    def _pattern_node_ids(cls, expr_index: int) -> dict[PatternNode, int]:
+        # Not cached: ``_match_node`` changes when an expansion is registered for, or applied to, another node
+        return {cls._match_node: 0}
 
     def can_be_applied(self, graph: gr.OrderedMultiDiConnectorGraph, expr_index: int, sdfg, permissive: bool = False):
         # All we need is the correct node

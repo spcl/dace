@@ -56,16 +56,20 @@ def all_dominators(
 ) -> dict[ControlFlowBlock, set[ControlFlowBlock]]:
     """Returns a mapping between each control flow block and all its dominators."""
     idom = idom or sdutil.immediate_dominators(cfg.nx, cfg.start_block)
-    # Create a dictionary of all dominators of each node by using the transitive closure of the DAG induced by the idoms
-    g = nx.DiGraph()
-    for node, dom in idom.items():
-        if node is dom:  # Skip root
-            continue
-        g.add_edge(node, dom)
-    tc = nx.transitive_closure_dag(g)
     alldoms: dict[ControlFlowBlock, set[ControlFlowBlock]] = {cfg.start_block: set()}
-    for node in tc:
-        alldoms[node] = {dst for _, dst in tc.out_edges(node)}
+    known: dict[ControlFlowBlock, set[ControlFlowBlock]] = {}
+    for block, dominator in idom.items():
+        if block is dominator:  # Skip root
+            continue
+        # The dominators of a block are its immediate dominator and the dominators of the latter
+        path = [block]
+        while path[-1] not in known and idom.get(path[-1], path[-1]) is not path[-1]:
+            path.append(idom[path[-1]])
+        known.setdefault(path[-1], set())
+        for each, parent in zip(path[-2::-1], path[:0:-1]):
+            known[each] = {parent, *known[parent]}
+        alldoms[block] = known[block]
+        alldoms[dominator] = known[dominator]
 
     return alldoms
 

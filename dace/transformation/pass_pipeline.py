@@ -46,12 +46,13 @@ class Modifies(Flag):
     Tasklets = auto()  #: Tasklets were created/removed or their contents were modified
     NestedSDFGs = auto()  #: SDFG nesting structure or properties of NestedSDFG nodes were modified
     Memlets = auto()  #: Memlets' existence, contents, or properties were modified
+    RegionCode = auto()  #: Conditions of branches, or conditions and ranges of loops, were modified
     Nodes = (
         AccessNodes | Scopes | Tasklets | NestedSDFGs
     )  #: Modification of any dataflow node (contained in an SDFG state) was made
     Edges = InterstateEdges | Memlets  #: Any edge (memlet or inter-state) was modified
     CFG = (
-        States | InterstateEdges
+        States | InterstateEdges | RegionCode
     )  #: A CFG (any level) was modified (connectivity or number of control flow blocks, but not their contents)
     Everything = (
         Descriptors | Symbols | CFG | Nodes | Memlets
@@ -74,6 +75,8 @@ class Pass:
     * ``modifies``: Which elements of the SDFG does this Pass modify (used to avoid re-applying when unnecessary)
     * ``should_reapply``: Given the modified elements of the SDFG, should this pass be rerun?
 
+    A pass may also override ``modified_elements``, if its return value tells which elements it modified this time.
+
     :seealso: Pipeline
     """
 
@@ -95,10 +98,22 @@ class Pass:
         """
         raise NotImplementedError
 
+    def modified_elements(self, pass_retval: Any) -> Modifies:
+        """
+        Which elements of the SDFG were modified by the last application of this pass. While ``modifies`` returns
+        everything that the pass may modify, this method can be more precise, so that a ``Pipeline`` reapplies fewer
+        passes. It is called directly after the pass was applied, and only if the pass did not return None.
+
+        :param pass_retval: The return value from applying this pass.
+        :return: A ``Modifies`` set of flags of modified elements, by default everything that the pass may modify.
+        """
+        return self.modifies()
+
     def should_reapply(self, modified: Modifies) -> bool:
         """
         In the context of a ``Pipeline``, queries whether this Pass should be rerun after other passes have run
-        and modified the SDFG.
+        and modified the SDFG. If this method returns False, applying the pass again must not have an effect (or, if
+        the pass is an analysis, must return the same result).
 
         :param modified: Flags specifying which elements of the SDFG were modified.
         :return: True if this Pass should be rerun when the given elements are modified.
@@ -331,17 +346,18 @@ class ControlFlowRegionPass(Pass):
         :return: A dictionary of ``{cfg_id: return value}`` for visited regions with a non-None return value, or None
                  if nothing was returned.
         """
-        result = {}
+        results: list[tuple[ControlFlowRegion, Any]] = []
         for region in sdfg.all_control_flow_regions(recursive=True, parent_first=self.top_down):
             if isinstance(region, ConditionalBlock) and not self.apply_to_conditionals:
                 continue
             retval = self.apply(region, pipeline_results)
             if retval is not None:
-                result[region.cfg_id] = retval
+                results.append((region, retval))
 
-        if not result:
+        if not results:
             return None
-        return result
+        # The pass may add and remove regions, so the IDs are only known at the end
+        return {region.cfg_id: retval for region, retval in results}
 
     def apply(self, region: ControlFlowRegion, pipeline_results: dict[str, Any]) -> Any | None:
         """
@@ -450,7 +466,15 @@ class Pipeline(Pass):
         self._depgraph: gr.OrderedDiGraph[Pass, None] | None = None
 
         # Keep track of what is modified as the pipeline is executing
-        self._modified: Modifies = Modifies.Nothing
+        self._modified: Modifies = Modifies.Nothing  # By the pass that is currently applied
+        self._total_modified: Modifies = Modifies.Nothing  # By all passes, since the pipeline was applied
+
+        # What was modified since each pass was last applied:
+        # * Whenever a pass is applied, it is set to Nothing (as nothing was modified yet)
+        # * As other passes apply, all existing passes union with what the current pass modified
+        # This allows us to check, for each pass, whether it (and its dependencies) should reapply since it was last
+        # applied.
+        self._applied_passes: dict[Pass, Modifies] = {}
 
     def _add_dependencies(self, passes: list[Pass]):
         """
@@ -511,6 +535,13 @@ class Pipeline(Pass):
 
         return result
 
+    def modified_elements(self, pass_retval: Any) -> Modifies:
+        """
+        Which elements of the SDFG were modified by the last application of this pipeline, i.e., by the passes that
+        were applied. Pipelines that modify the SDFG outside of their passes must add those elements.
+        """
+        return self._total_modified
+
     def should_reapply(self, modified: Modifies) -> bool:
         return any(p.should_reapply(modified) for p in self.passes)
 
@@ -568,12 +599,7 @@ class Pipeline(Pass):
         if self._depgraph is None:
             self._depgraph = self._make_dependency_graph()
 
-        # Maintain a dictionary for each applied pass:
-        # * Whenever a pass is applied, it is set to Nothing (as nothing was modified yet)
-        # * As other passes apply, all existing passes union with what the current pass modified
-        # This allows us to check, for each pass, whether it (and its dependencies) should reapply since it was last
-        # applied.
-        applied_passes: dict[Pass, Modifies] = {}
+        applied_passes = self._applied_passes
 
         def reapply_recursive(p: Pass):
             """Reapply pass dependencies in a recursive fashion."""
@@ -599,6 +625,7 @@ class Pipeline(Pass):
                 yield pass_to_apply
 
                 if self._modified != Modifies.Nothing:
+                    self._total_modified |= self._modified
                     for old_pass in applied_passes.keys():
                         applied_passes[old_pass] |= self._modified
                 applied_passes[pass_to_apply] = Modifies.Nothing
@@ -614,7 +641,29 @@ class Pipeline(Pass):
         """
         return p.apply_pass(sdfg, state)
 
+    def subpass_modified_elements(self, p: Pass, pass_retval: Any) -> Modifies:
+        """
+        Which elements were modified by a pass of the pipeline. Pipelines that change the return value of passes in
+        ``apply_subpass`` also need to override this method.
+
+        :param p: The pass that was applied.
+        :param pass_retval: The return value of ``apply_subpass``, which is not None.
+        :return: A ``Modifies`` set of flags of modified elements.
+        """
+        return p.modified_elements(pass_retval)
+
+    def _reset_modified(self) -> None:
+        """Forgets which passes were applied, as the SDFG may have been modified by others since then."""
+        self._modified = Modifies.Nothing
+        self._total_modified = Modifies.Nothing
+        self._applied_passes = {}
+
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
+        self._reset_modified()
+        return self._apply_passes(sdfg, pipeline_results)
+
+    def _apply_passes(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
+        """Applies the passes in the pipeline that were not applied yet or need to be reapplied."""
         state = pipeline_results
         retval = {}
         self._modified = Modifies.Nothing
@@ -623,7 +672,7 @@ class Pipeline(Pass):
             if r is not None:
                 state[type(p).__name__] = r
                 retval[type(p).__name__] = r
-                self._modified = p.modifies()
+                self._modified = self.subpass_modified_elements(p, r)
 
         if retval:
             return retval
@@ -639,6 +688,9 @@ class FixedPointPipeline(Pipeline):
     """
     A special type of Pipeline that applies its ``Pass`` objects in repeated succession until they all stop modifying
     the SDFG (i.e., by returning None).
+
+    A pass is applied again if it modified the SDFG in the last succession, or if other passes modified elements that
+    affect it (see ``Pass.should_reapply``) since it was last applied. The same holds for analyses the passes depend on.
 
     :see: Pipeline
     """
@@ -658,8 +710,14 @@ class FixedPointPipeline(Pipeline):
         """
         state = pipeline_results
         retval = {}
+        self._reset_modified()
         while True:
-            newret = super().apply_pass(sdfg, state)
+            newret = self._apply_passes(sdfg, state)
+
+            # A pass that modified the SDFG may not be done, even if its own modifications do not affect it otherwise
+            for p in self.passes:
+                if newret and type(p).__name__ in newret and p.modifies() != Modifies.Nothing:
+                    self._applied_passes.pop(p, None)
 
             # Remove dependencies from pipeline
             if newret:

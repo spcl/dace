@@ -19,10 +19,12 @@ class ReferenceToView(ppl.Pass):
     CATEGORY: str = "Simplification"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes
+        return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.AccessNodes
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.States | ppl.Modifies.Descriptors
+        )
 
     def depends_on(self):
         return [ap.FindAccessStates, ap.FindReferenceSources]

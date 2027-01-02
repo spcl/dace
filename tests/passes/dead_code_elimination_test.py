@@ -627,12 +627,18 @@ def test_dde_keeps_data_written_through_live_view():
 
 
 @pytest.mark.parametrize("is_read", (False, True))
-def test_dde_local_in_scope(is_read):
+@pytest.mark.parametrize("in_loop", (False, True))
+def test_dde_local_in_scope(in_loop, is_read):
     """An empty memlet to the scope exit does not keep data alive, unless another node reads the data."""
-    sdfg = dace.SDFG(f"dde_local_in_scope_{is_read}")
+    sdfg = dace.SDFG(f"dde_local_in_scope_{in_loop}_{is_read}")
     sdfg.add_array("a", [20], dace.float64)
     sdfg.add_scalar("local", dace.float64, transient=True)
-    state = sdfg.add_state()
+    if in_loop:
+        loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state(is_start_block=True)
+    else:
+        state = sdfg.add_state()
     entry, exit_node = state.add_map("map", {"i": "0:20"})
     compute = state.add_tasklet("compute", {}, {"used", "unused"}, "used = i; unused = i + 1")
     local = state.add_access("local")
@@ -657,6 +663,32 @@ def test_dde_local_in_scope(is_read):
         a = np.zeros(20)
         sdfg(a=a)
         assert np.array_equal(a, np.arange(20))
+
+
+@pytest.mark.parametrize("states", (1, 4))
+def test_dde_chain_in_loop(states):
+    """All states of a loop can reach each other, but a chain of unused data is still removed in one application."""
+    sdfg = dace.SDFG("dde_chain_in_loop")
+    sdfg.add_array("A", [20], dace.float64)
+    loop = LoopRegion("loop", "i < 20", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    blocks = [loop.add_state(is_start_block=True)]
+    blocks += [loop.add_state_after(blocks[0]) for _ in range(states - 1)]
+    # Later computations are in earlier states, which are visited last
+    previous = "A"
+    for i in range(8):
+        name = f"tmp{i}"
+        sdfg.add_scalar(name, dace.float64, transient=True)
+        state = blocks[-1 - i % states]
+        tasklet = state.add_tasklet(name, {"a"}, {"b"}, "b = a + 1")
+        state.add_edge(state.add_read(previous), None, tasklet, "a", dace.Memlet(f"{previous}[0]"))
+        state.add_edge(tasklet, "b", state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+        previous = name
+
+    pipeline = Pipeline([DeadDataflowElimination()])
+    assert pipeline.apply_pass(sdfg, {})
+    assert all(state.number_of_nodes() == 0 for state in blocks)
+    assert "DeadDataflowElimination" not in pipeline.apply_pass(sdfg, {})
 
 
 if __name__ == "__main__":
@@ -690,3 +722,8 @@ if __name__ == "__main__":
     test_prune_single_branch_conditional_block()
     test_dde_loop_condition()
     test_dde_keeps_data_written_through_live_view()
+    for in_loop in (False, True):
+        for is_read in (False, True):
+            test_dde_local_in_scope(in_loop, is_read)
+    test_dde_chain_in_loop(1)
+    test_dde_chain_in_loop(4)

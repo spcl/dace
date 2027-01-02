@@ -27,6 +27,11 @@ class SimplifyAndFuseMaps(AlternatingPipeline):
     """
     Alternates between simplification and the fusion of pairs of maps until no more maps can be fused. Map fusion removes
     data, which may allow simplification to fuse states, which brings more maps together.
+
+    Passes that need a simplified SDFG with fused maps should depend on this pass, rather than on ``SimplifyPass`` and
+    ``FullMapFusion`` separately. Separate dependencies would each run once, and miss the maps that can only be fused
+    after another simplification. As one dependency, a pipeline also runs both once for the entire SDFG and shares the
+    result between the passes that depend on it, repeating them only if the SDFG was modified in between.
     """
 
     CATEGORY: str = "Optimization"

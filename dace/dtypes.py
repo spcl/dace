@@ -2,6 +2,7 @@
 """A module that contains various DaCe type definitions."""
 
 import builtins
+import copy
 import ctypes
 import inspect
 import json
@@ -655,6 +656,14 @@ class typeclass:
 
     def __hash__(self):
         return hash((self.type, self.ctype))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "typeclass":
+        if type(self) is typeclass:  # Basic types do not change
+            return self
+        result = type(self).__new__(type(self))
+        memo[id(self)] = result
+        result.__dict__.update({name: copy.deepcopy(value, memo) for name, value in self.__dict__.items()})
+        return result
 
     def to_string(self):
         """A Numpy-like string-representation of the underlying data type."""
@@ -1892,7 +1901,7 @@ def paramdec(dec):
 
 def deduplicate(iterable):
     """Removes duplicates in the passed iterable."""
-    return type(iterable)(sorted(set(iterable), key=lambda x: iterable.index(x)))
+    return type(iterable)(dict.fromkeys(iterable))
 
 
 namere = re.compile(r"^[a-zA-Z_][a-zA-Z_0-9]*$")

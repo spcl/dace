@@ -1710,7 +1710,7 @@ def inline_sdfgs(sdfg: SDFG, permissive: bool = False, progress: bool = None, mu
             inliner = InlineMultistateSDFG()
             inliner.setup_match(
                 sdfg=parent_sdfg,
-                cfg_id=parent_state.parent_graph.cfg_id,
+                cfg_id=-1,  # Not used, as the match contains the node itself
                 state_id=parent_state_id,
                 subgraph=candidate,
                 expr_index=0,
@@ -1727,7 +1727,7 @@ def inline_sdfgs(sdfg: SDFG, permissive: bool = False, progress: bool = None, mu
         inliner = InlineSDFG()
         inliner.setup_match(
             sdfg=parent_sdfg,
-            cfg_id=parent_state.parent_graph.cfg_id,
+            cfg_id=-1,  # Not used, as the match contains the node itself
             state_id=parent_state_id,
             subgraph=candidate,
             expr_index=0,
