@@ -15,6 +15,9 @@ import warnings
 import numpy as np
 
 import dace
+from dace import SDFG, InterstateEdge, Memlet
+from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow import GPUTransformMap
 
 
 def dace_inhibitor(f):
@@ -99,8 +102,45 @@ def test_a_state_on_a_created_stream_still_synchronizes_that_stream():
     )
 
 
+def test_the_synchronization_before_a_host_node_names_the_state_in_its_region():
+    """
+    A host access node that a GPU map writes and a host map reads waits for the stream of the GPU map. The line
+    that does so names its state by the position of the state in its control flow region, which is not its position
+    in the SDFG.
+    """
+    sdfg = SDFG("gpu_stream_synchronization_in_region")
+    for name in "ABC":
+        sdfg.add_array(name, [20], dace.float64)
+    sdfg.add_symbol("step", dace.int64)
+    before = sdfg.add_state("before", is_start_block=True)
+    loop = LoopRegion("loop", "step < 4", "step", "step = 0", "step = step + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(before, loop, InterstateEdge())
+    first = loop.add_state("first", is_start_block=True)
+    second = loop.add_state_after(first, "second")
+    _, map_entry, map_exit = second.add_mapped_tasklet(
+        "double", {"i": "0:20"}, {"a": Memlet("A[i]")}, "b = 2 * a", {"b": Memlet("B[i]")}, external_edges=True
+    )
+    written = next(edge.dst for edge in second.out_edges(map_exit))
+    second.add_mapped_tasklet(
+        "triple",
+        {"i": "0:20"},
+        {"b": Memlet("B[i]")},
+        "c = 3 * b",
+        {"c": Memlet("C[i]")},
+        external_edges=True,
+        input_nodes={"B": written},
+    )
+    GPUTransformMap.apply_to(sdfg, map_entry=map_entry)
+    sdfg.validate()
+
+    code = "\n".join(generated.clean_code for generated in sdfg.generate_code())
+    assert "StreamSynchronize" in code
+
+
 if __name__ == "__main__":
     test_the_default_stream_is_synchronized_at_the_end_of_its_state()
     test_the_synchronization_fences_the_callback_rather_than_preceding_it()
     test_the_default_stream_is_never_rendered_as_an_array_index()
     test_a_state_on_a_created_stream_still_synchronizes_that_stream()
+    test_the_synchronization_before_a_host_node_names_the_state_in_its_region()
