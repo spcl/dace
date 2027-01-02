@@ -611,6 +611,20 @@ def test_merge_states_refuses_other_control_flow():
     assert "not the only state after the first" in str(merge_states(states[0], states[1]))
 
 
+def test_merge_states_refuses_the_head_of_a_cycle():
+    """
+    The state with which a region begins may have one incoming edge, from the end of a cycle. It is not only
+    entered over that edge, so it does not become part of the state before it.
+    """
+    sdfg, states = make_program("merge_states_cycle_head")
+    # Run the five states in a cycle that begins with the first one
+    sdfg.add_edge(states[-1], states[0], InterstateEdge(condition="N > 100"))
+    before = serialize.dumps(sdfg.to_json())
+    refusal = merge_states(states[-1], states[0])
+    assert "the block with which its control flow region begins" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
 def test_merge_states_refuses_side_effects():
     """What a side effect sees or changes is not in the dataflow, so it keeps its state to itself."""
     for with_side_effects in (0, 1):
@@ -775,6 +789,7 @@ if __name__ == "__main__":
     test_split_the_first_state()
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
+    test_merge_states_refuses_the_head_of_a_cycle()
     test_merge_states_refuses_side_effects()
     test_merge_states_moves_nested_sdfgs()
     test_dissolve_region()

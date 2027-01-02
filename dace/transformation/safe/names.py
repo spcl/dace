@@ -209,6 +209,23 @@ def is_integer_polynomial(value: sympy.Basic) -> bool:
     return False
 
 
+def entered_through_one_edge(region: ControlFlowRegion, state: SDFGState) -> bool:
+    """
+    Tells whether a state is only ever entered over its one incoming edge.
+
+    :param region: The control flow region of the state.
+    :param state: The state.
+    :return: True if the state has one incoming edge and the region does not begin with it; False also if the
+             region does not say where it begins.
+    """
+    if region.in_degree(state) != 1:
+        return False
+    try:
+        return region.start_block is not state
+    except ValueError:
+        return False
+
+
 def integer_types_of_symbol(sdfg: SDFG, name: str, visiting: frozenset[str] = frozenset()) -> list[str] | None:
     """
     Finds the integer types that decide the type of a symbol.
@@ -280,7 +297,7 @@ def substitute_definition(edge: graph.Edge, name: str) -> bool | Refusal:
     if not isinstance(state, SDFGState):
         return Refusal("The edge does not lead to a state", state)
     region = state.parent_graph
-    if region.in_degree(state) != 1 or region.start_block is state:
+    if not entered_through_one_edge(region, state):
         return Refusal("The edge is not the only way into the state", state)
     sdfg = state.sdfg
     value = symbolic.pystr_to_symbolic(assignments[name])
@@ -378,7 +395,7 @@ def assign_to_new_symbol(edge: graph.Edge, name: str, new_name: str) -> bool | R
     if not isinstance(state, SDFGState):
         return Refusal("The edge does not lead to a state", state)
     region = state.parent_graph
-    if region.in_degree(state) != 1 or region.start_block is state:
+    if not entered_through_one_edge(region, state):
         return Refusal("The edge is not the only way into the state", state)
     sdfg = state.sdfg
     if not dtypes.validate_name(new_name) or "." in new_name:
@@ -443,7 +460,7 @@ def move_assignment_before_state(edge: graph.Edge, name: str) -> bool | Refusal:
     region = state.parent_graph
     if region.out_degree(state) != 1 or not edge.data.is_unconditional():
         return Refusal("The edge is not the only way out of the state, or has a condition", state, edge)
-    if region.in_degree(state) != 1 or region.start_block is state:
+    if not entered_through_one_edge(region, state):
         return Refusal("The state is not entered through exactly one edge", state)
     before = region.in_edges(state)[0]
     if before.src is state:

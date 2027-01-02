@@ -31,7 +31,7 @@ import copy
 
 import networkx
 
-from dace import SDFG, Memlet, SDFGState, data
+from dace import SDFG, Memlet, SDFGState, data, subsets, symbolic
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -238,12 +238,81 @@ class Use:
     :param write: True for a write, False for a read.
     :param begin: The node before which the use has not begun. A read begins at its access node.
     :param end: The node after which the use is over. A write is over at its access node.
+    :param region: The elements of the container that the use may touch, if the memlet at its access node names
+                   them; None if they are not known, which stands for all of them.
     """
 
-    def __init__(self, write: bool, begin: nodes.Node, end: nodes.Node) -> None:
+    def __init__(self, write: bool, begin: nodes.Node, end: nodes.Node, region: subsets.Range | None = None) -> None:
         self.write = write
         self.begin = begin
         self.end = end
+        self.region = region
+
+    @property
+    def access_node(self) -> nodes.Node:
+        """The access node of the use: where a read begins and where a write is over."""
+        return self.end if self.write else self.begin
+
+
+def region_of_use(state: SDFGState, edge: gr.MultiConnectorEdge, write: bool) -> subsets.Range | None:
+    """
+    Finds the elements of a container that the memlet on an edge at one of its access nodes names. The memlet
+    outside of a scope covers what the scope uses, so the region covers the use.
+
+    :param state: The state.
+    :param edge: An edge that leaves the access node (a read) or enters it (a write).
+    :param write: True if the edge enters the access node.
+    :return: The region, or None if it is not known: the node is not one of a plain array or scalar, or the memlet
+             does not name a plain range of all the dimensions of the container.
+    """
+    node = edge.dst if write else edge.src
+    descriptor = state.sdfg.arrays.get(node.data)
+    if type(descriptor) not in (data.Array, data.Scalar) or edge.data.is_empty():
+        return None
+    region = edge.data.get_dst_subset(edge, state) if write else edge.data.get_src_subset(edge, state)
+    if not isinstance(region, subsets.Range) or len(region.ranges) != len(descriptor.shape):
+        return None
+    return region
+
+
+def known_disjoint(first: Use, second: Use) -> bool:
+    """
+    Tells whether two uses of a container are known to touch no element in common. Uses without a common element
+    have no order: it makes no difference which of them runs first, or whether they run at the same time.
+
+    :param first: A use.
+    :param second: Another use, of the same container.
+    :return: True if both uses name their elements, at access nodes of the same name, and one dimension keeps the
+             two regions apart: the ranges do not overlap there, or they have the same step and begin at elements
+             that are not a multiple of the step apart. False if they may have an element in common.
+    """
+    if first.region is None or second.region is None or first.access_node.data != second.access_node.data:
+        return False
+    if len(first.region.ranges) != len(second.region.ranges):
+        return False
+    if any(size != 1 for size in first.region.tile_sizes + second.region.tile_sizes):
+        return False
+    for (begin, _, step), (other_begin, _, other_step) in zip(first.region.ranges, second.region.ranges):
+        # Two ranges of the same step never meet if their first elements are not a multiple of the step apart
+        distance = symbolic.simplify(begin - other_begin)
+        if step == other_step and step.is_Integer and distance.is_Integer and step > 1 and distance % step != 0:
+            return True
+    try:
+        return first.region.intersects(second.region) is False
+    except TypeError:
+        # The bounds cannot be compared
+        return False
+
+
+def conflict(first: Use, second: Use) -> bool:
+    """
+    Tells whether two uses of one container have an order that a change must keep.
+
+    :param first: A use.
+    :param second: Another use, of the same container.
+    :return: True if one of the two writes and they may touch a common element.
+    """
+    return (first.write or second.write) and not known_disjoint(first, second)
 
 
 def uses_at(state: SDFGState, access_nodes: list[nodes.AccessNode]) -> list[Use]:
@@ -257,10 +326,39 @@ def uses_at(state: SDFGState, access_nodes: list[nodes.AccessNode]) -> list[Use]
     result: list[Use] = []
     for node in access_nodes:
         for edge in state.out_edges(node):
-            result.extend(Use(False, node, end) for end in read_ends(state, edge))
+            region = region_of_use(state, edge, False)
+            result.extend(Use(False, node, end, region) for end in read_ends(state, edge))
         for edge in state.in_edges(node):
-            result.extend(Use(True, begin, node) for begin in write_starts(state, edge))
+            region = region_of_use(state, edge, True)
+            result.extend(Use(True, begin, node, region) for begin in write_starts(state, edge))
     return result
+
+
+def join_write_nodes(state: SDFGState, access_nodes: list[nodes.AccessNode]) -> nodes.AccessNode | None:
+    """
+    Lets the writes to several access nodes of one container lead to the first of these nodes, if the state only
+    writes to them. Such a node orders nothing after itself, so the order of everything in the state stays as it
+    is.
+
+    :param state: The state.
+    :param access_nodes: Access nodes of one container.
+    :return: The node that is left, or None if one of the nodes is read, is inside of a scope or is not only
+             written by memlets that carry data into the container; nothing is changed then.
+    """
+    kept = access_nodes[0]
+    for node in access_nodes:
+        if state.out_degree(node) != 0 or state.entry_node(node) is not None:
+            return None
+        if node.data != kept.data or node.setzero != kept.setzero:
+            return None
+        if any(edge.dst_conn is not None or edge.data.is_empty() for edge in state.in_edges(node)):
+            return None
+    for node in access_nodes[1:]:
+        for edge in state.in_edges(node):
+            state.remove_edge(edge)
+            state.add_edge(edge.src, edge.src_conn, kept, None, edge.data)
+        state.remove_node(node)
+    return kept
 
 
 def last_access_node(state: SDFGState, access_nodes: list[nodes.AccessNode]) -> nodes.AccessNode | None:
@@ -455,6 +553,13 @@ def edge_before(state: SDFGState) -> gr.Edge | Refusal:
     entering = graph.in_edges(state)
     if len(entering) != 1:
         return Refusal("The state is not reached by exactly one edge", state)
+    # The block with which a region begins is also entered from outside of the region, without any edge
+    try:
+        begins_region = graph.start_block is state
+    except ValueError:
+        begins_region = True
+    if begins_region:
+        return Refusal("The state is, or may be, the block with which its control flow region begins", state)
     edge = entering[0]
     if not isinstance(edge.src, SDFGState) or edge.src is state:
         return Refusal("The block before the state is not another state", state, edge.src)
@@ -506,9 +611,11 @@ class Move:
             if isinstance(node, nodes.AccessNode) and not is_view_node(state, node):
                 self.note(container_names(state, node, targets), [], self.inner_containers)
         for edge in self.reads:
-            self.note(container_names(state, edge.src, targets), [Use(False, edge.src, edge.src)], self.read_containers)
+            read = [Use(False, edge.src, edge.src, region_of_use(state, edge, False))]
+            self.note(container_names(state, edge.src, targets), read, self.read_containers)
         for edge in self.writes:
-            written = [Use(True, begin, edge.dst) for begin in write_starts(state, edge)]
+            region = region_of_use(state, edge, True)
+            written = [Use(True, begin, edge.dst, region) for begin in write_starts(state, edge)]
             self.note(container_names(state, edge.dst, targets), written, self.written_containers)
         self.containers = self.read_containers | self.written_containers | self.inner_containers
         self.side_effects = any(
@@ -584,10 +691,19 @@ def independence_refusal(uses: StateUses, move: Move) -> Refusal | None:
         if name in uses.views and uses.views[name] != move.views[name]:
             return Refusal("A view of one name stands for different data in the two states", name)
     for name in sorted(move.containers & set(uses.access_nodes)):
-        if name in move.written_containers or name in move.inner_containers:
-            return Refusal("The computation writes a container that the state uses", name, state)
-        if any(state.in_degree(node) > 0 for node in uses.access_nodes[name]):
-            return Refusal("The computation reads a container that the state writes", name, state)
+        if name in move.inner_containers or uses.in_scope(name):
+            # Uses inside of scopes do not say which elements they touch
+            if name in move.written_containers or name in move.inner_containers:
+                return Refusal("The computation writes a container that the state uses", name, state)
+            if any(state.in_degree(node) > 0 for node in uses.access_nodes[name]):
+                return Refusal("The computation reads a container that the state writes", name, state)
+            continue
+        earlier = uses_at(state, uses.access_nodes[name])
+        for use in move.uses.get(name, ()):
+            if any(conflict(before, use) for before in earlier):
+                if use.write:
+                    return Refusal("The computation writes a container that the state uses", name, state)
+                return Refusal("The computation reads a container that the state writes", name, state)
     return None
 
 
@@ -598,8 +714,9 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
     that state that it conflicts with. Whether the computation may pass what lies between the two states is for the
     caller to check.
 
-    Two uses of a container conflict if at least one of them writes. A use through a reference counts for every
-    container that the reference may point to. For every use of the computation, every use of the earlier state
+    Two uses of a container conflict if at least one of them writes and they may touch a common element: uses
+    whose memlets name regions that one dimension keeps apart have no order (:func:`known_disjoint`). A use through
+    a reference counts for every container that the reference may point to. For every use of the computation, every use of the earlier state
     that conflicts with it must be over before it begins, by a path in the state. A read of the computation gets
     such paths by reading from the access node that the writes of the earlier state lead to, if there is one of the
     same name; everything else has to follow from the dataflow, and is checked after the move.
@@ -636,16 +753,36 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
         if name in move.inner_containers or uses.in_scope(name):
             return Refusal("A container that both states use and one of them writes is used in a scope", name)
         earlier = uses_at(first, prior_nodes)
-        for use in move.uses.get(name, ()):
-            ordered.extend((name, before, use) for before in earlier if before.write or use.write)
+        own = move.uses.get(name, ())
+
+        def written_before(node: nodes.AccessNode) -> list[nodes.AccessNode]:
+            """Lists the access nodes of the writes of the earlier state that a read at a node has to see."""
+            ends = [
+                before.end
+                for before in earlier
+                if before.write
+                and before.end.data == node.data
+                and any(use.begin is node and not use.write and conflict(before, use) for use in own)
+            ]
+            return list(dict.fromkeys(ends))
+
+        # A read that has to see writes to several access nodes, none of which comes last, can follow them all if
+        # they lead to one node
         for node in read_nodes:
-            written_to = [before.end for before in earlier if before.write and before.end.data == node.data]
+            written_to = written_before(node)
+            if len(written_to) > 1 and last_access_node(first, written_to) is None:
+                if join_write_nodes(first, written_to) is not None:
+                    for removed in written_to[1:]:
+                        prior_nodes.remove(removed)
+                    earlier = uses_at(first, prior_nodes)
+        for use in own:
+            ordered.extend((name, before, use) for before in earlier if conflict(before, use))
+        for node in read_nodes:
+            written_to = written_before(node)
             if node not in attach and written_to:
-                same_name = [other for other in prior_nodes if other.data == node.data]
-                last = last_access_node(first, same_name)
+                last = last_access_node(first, written_to)
                 if last is not None and container_names(state, node, uses.targets) == [name]:
                     attach[node] = last
-
     # Move the nodes. An access node that the rest of the state still uses stays, and the computation gets another.
     own_edges: dict[gr.MultiConnectorEdge, None] = dict.fromkeys(move.reads + move.writes)
     for node in move.nodes:
