@@ -587,6 +587,49 @@ def test_insert_copy_refusals():
     assert "does not connect an access node with a computation" in str(insert_copy(state, copy_edge))
 
 
+def make_copy_through_other_memory(name: str, read_by_tasklet: bool) -> SDFG:
+    """
+    Builds ``A -> on_device -> B``, where ``on_device`` is a transient in the memory of a GPU and ``A`` and ``B``
+    are in the memory of the host.
+
+    :param name: The name of the SDFG.
+    :param read_by_tasklet: If True, a tasklet that runs on the host also reads one element of the transient.
+    :return: The SDFG.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("B", [N], dace.float64, storage=dace.StorageType.CPU_Heap)
+    sdfg.add_array("C", [1], dace.float64, storage=dace.StorageType.CPU_Heap)
+    sdfg.add_transient("on_host", [N], dace.float64, storage=dace.StorageType.CPU_Heap)
+    state = sdfg.add_state("copy", is_start_block=True)
+    middle = state.add_access("on_host")
+    state.add_edge(state.add_read("A"), None, middle, None, Memlet("A[0:N]"))
+    state.add_edge(middle, None, state.add_write("B"), None, Memlet("on_host[0:N]"))
+    if read_by_tasklet:
+        tasklet = state.add_tasklet("first", {"value"}, {"result"}, "result = value")
+        state.add_edge(middle, None, tasklet, "value", Memlet("on_host[0]"))
+        state.add_edge(tasklet, "result", state.add_write("C"), None, Memlet("C[0]"))
+    return sdfg
+
+
+def test_copy_through_other_memory():
+    """
+    Where a copy lies does not change what is computed: a transient on the host that holds a copy of an array on a
+    GPU goes, if everything that read it can reach the memory of the GPU.
+    """
+    sdfg = make_copy_through_other_memory("copy_through_other_memory", read_by_tasklet=False)
+    assert eliminate_container(sdfg, "on_host") is True
+    assert "on_host" not in sdfg.arrays
+    (edge,) = sdfg.nodes()[0].edges()
+    assert edge.src.data == "A" and edge.dst.data == "B"
+
+    sdfg = make_copy_through_other_memory("copy_through_other_memory_read_on_host", read_by_tasklet=True)
+    before = serialize.dumps(sdfg.to_json())
+    refusal = eliminate_container(sdfg, "on_host")
+    assert "A tasklet that runs on the host cannot access a container on a GPU" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
 def test_inline_view_refuses_other_containers():
     sdfg, _ = make_copy_in_program("inline_view_refuses")
     assert "not a view of an array" in str(inline_view(sdfg, "window"))
@@ -615,4 +658,5 @@ if __name__ == "__main__":
     test_insert_copy_inside_of_a_scope()
     test_insert_copy_inside_of_a_scope_refuses()
     test_insert_copy_refusals()
+    test_copy_through_other_memory()
     test_inline_view_refuses_other_containers()

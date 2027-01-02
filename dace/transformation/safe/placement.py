@@ -15,6 +15,9 @@ from dace.sdfg import graph, nodes
 from dace.sdfg import scope as sdscope
 from dace.transformation.refusal import Refusal
 
+#: Storage types that only code on a GPU can address.
+GPU_ONLY_STORAGES = (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared)
+
 
 def effective_schedule(schedules: list[dtypes.ScheduleType]) -> dtypes.ScheduleType | None:
     """
@@ -46,6 +49,9 @@ def access_refusal(state: SDFGState, edge: graph.MultiConnectorEdge) -> Refusal 
         schedule = effective_schedule(sdscope.enclosing_schedules(state, end))
         if schedule is not None and dtypes.can_access(schedule, storage) is False:
             return Refusal("A container cannot be accessed from the schedule around its use", edge, storage, schedule)
+        # Code of the host cannot address the memory of a GPU. Library nodes and nested SDFGs pass it on.
+        if schedule is None and isinstance(end, nodes.Tasklet) and storage in GPU_ONLY_STORAGES:
+            return Refusal("A tasklet that runs on the host cannot access a container on a GPU", edge, storage)
     return None
 
 

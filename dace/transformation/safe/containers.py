@@ -41,7 +41,7 @@ from dace import SDFG, Memlet, SDFGState, data, dtypes, journal, subsets, symbol
 from dace.sdfg import graph, nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
-from dace.transformation.safe import occurrences, states
+from dace.transformation.safe import occurrences, placement, states
 from dace.transformation.safe.composition import atom
 
 
@@ -568,8 +568,8 @@ def copy_partner(
     if refusal is not None:
         return refusal
     other = sdfg.arrays[partner.data]
-    if other.dtype != descriptor.dtype or other.storage != descriptor.storage:
-        return Refusal("The two containers differ in the type of their elements or in where they are stored", name)
+    if other.dtype != descriptor.dtype:
+        return Refusal("The two containers differ in the type of their elements", name, partner)
     if other.may_alias or descriptor.may_alias:
         return Refusal("One of the two containers may share its memory with another container", name, partner)
     if state.entry_node(node) is not state.entry_node(partner):
@@ -583,8 +583,13 @@ def copy_partner(
     else:
         own_subset = memlet.get_dst_subset(copy_edge, state)
         region_subset = memlet.get_src_subset(copy_edge, state)
+    # A copy whose memlet names the elements of one container only moves them to or from the beginning of the other
+    # one, in as many elements as it names; this is the whole of the other container if the two have the same shape,
+    # which is checked with the region
     if region_subset is None:
-        return Refusal("The edge does not say which region of the other container it moves", copy_edge)
+        region_subset = subsets.Range.from_array(other)
+    if own_subset is None:
+        own_subset = subsets.Range.from_array(descriptor)
     if own_subset is not None and own_subset != subsets.Range.from_array(descriptor):
         return Refusal("The edge does not move the whole container", copy_edge, own_subset)
     return region_for(descriptor, partner.data, region_subset)
@@ -636,6 +641,7 @@ def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusa
     :param name: The name of the container.
     :param region: The region of the other container that holds its elements.
     :return: None, or the reason for which the container cannot lie in memory as the region does.
+    :note: Changes the program also if it refuses; to be called by a safe change, which undoes it.
     """
     descriptor = sdfg.arrays[name]
     other = sdfg.arrays[region.container]
@@ -661,6 +667,15 @@ def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusa
     view.transient = True
     journal.touch(sdfg.arrays)
     sdfg.arrays[name] = view
+    if other.storage != descriptor.storage:
+        # The container lay in other memory than the region does: what used it must be able to reach that memory
+        for edge in state.edges():
+            if edge.data.data == name:
+                refusal = placement.access_refusal(state, edge)
+                if refusal is not None:
+                    return Refusal(
+                        "The container is used where the memory of the region cannot be reached", name, cause=refusal
+                    )
     return None
 
 
